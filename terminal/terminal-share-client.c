@@ -28,7 +28,12 @@
  * prints the available sessions numbered 1, 2, 3, ... and waits for
  * the user to pick a number before attaching. In attach mode the client's own terminal is put in raw
  * mode and switched to the alternate screen, so detaching restores
- * the caller's terminal exactly. Ctrl+] detaches. Everything else
+ * the caller's terminal exactly. Ctrl+] detaches. Ctrl+\ (0x1c)
+ * enters tab-jump mode: the tab bar shows an index on each tab
+ * ([1], [2], ..., [9], [a], ... up to 35 tabs) and the next
+ * index key jumps to that tab (GOTO); Esc or Ctrl+\ again cancels,
+ * and any other key cancels and is forwarded to the host, so an
+ * accidental leader press eats no keystroke. Everything else
  * typed is forwarded verbatim to the host tab, so arrows, Ctrl-C and
  * so on behave as they do locally; the host menu is rendered dim
  * and is not interactive, and the remote cannot toggle sharing.
@@ -78,6 +83,14 @@ typedef struct
   gint n_tabs;
   gint active_tab;
   gboolean tabs_close_buttons;
+  /* Tab-jump mode (leader Ctrl+\, 0x1c). While set, input is not
+   * forwarded; the next key is an index, Esc, the leader again,
+   * Ctrl+] (detach), or a key to cancel-and-forward. */
+  gboolean jump_mode;
+  /* Bytes of an escape sequence split across two reads, held while
+   * waiting for the rest of the sequence in jump mode. */
+  gchar pending[128];
+  gsize pending_len;
   glong client_cols;
   glong client_rows;
   gchar *exit_message;
@@ -353,6 +366,31 @@ client_tab_cell_width (glong title_cells, gboolean close_buttons)
   return 1 + title_cells + (close_buttons ? 2 : 0) + 1;
 }
 
+/* Tab-jump indices: 1-based, '1'-'9' for tabs 1-9, 'a'-'z' for
+ * tabs 10-35. Tabs beyond 35 show no index and cannot be jumped
+ * to in this version (no two-key indices). */
+static gchar
+client_jump_index_char (gint i)
+{
+  if (i < 0 || i >= 35)
+    return '\0';
+  if (i < 9)
+    return (gchar) ('1' + i);
+  return (gchar) ('a' + (i - 9));
+}
+
+static gint
+client_jump_index_for_char (gchar ch)
+{
+  if (ch >= '1' && ch <= '9')
+    return ch - '1';
+  if (ch >= 'a' && ch <= 'z')
+    return 9 + (ch - 'a');
+  if (ch >= 'A' && ch <= 'Z')
+    return 9 + (ch - 'A');
+  return -1;
+}
+
 static void
 client_render_tabbar (GString *out, Client *c)
 {
@@ -366,6 +404,7 @@ client_render_tabbar (GString *out, Client *c)
   const gchar *active_style = "\e[1;38;5;240;48;5;250m";
   glong width = c->grid_cols;
   gchar **shown = NULL;
+  gchar **full = NULL; /* full (untruncated) title, index prefix included */
   glong *shown_width = NULL;
   gboolean *visible = NULL;
   glong total, rendered;
@@ -379,11 +418,18 @@ client_render_tabbar (GString *out, Client *c)
     }
 
   shown = g_new0 (gchar *, c->n_tabs);
+  full = g_new0 (gchar *, c->n_tabs);
   shown_width = g_new0 (glong, c->n_tabs);
   visible = g_new0 (gboolean, c->n_tabs);
   for (i = 0; i < c->n_tabs; i++)
     {
-      shown[i] = g_strdup (c->tabs[i] != NULL ? c->tabs[i] : "");
+      const gchar *title = c->tabs[i] != NULL ? c->tabs[i] : "";
+      gchar idx = c->jump_mode ? client_jump_index_char (i) : '\0';
+      if (idx != '\0')
+        full[i] = g_strdup_printf ("[%c] %s", idx, title);
+      else
+        full[i] = g_strdup (title);
+      shown[i] = g_strdup (full[i]);
       shown_width[i] = client_visible_width (shown[i]);
       visible[i] = TRUE;
     }
@@ -451,7 +497,7 @@ client_render_tabbar (GString *out, Client *c)
           gchar *next;
           if (new_max < 1)
             new_max = 1;
-          next = client_ellipsize_title (c->tabs[widest], new_max);
+          next = client_ellipsize_title (shown[widest], new_max);
           g_free (shown[widest]);
           shown[widest] = next;
           shown_width[widest] = client_visible_width (next);
@@ -471,7 +517,7 @@ client_render_tabbar (GString *out, Client *c)
           gchar *next;
           if (budget < 1)
             budget = 1;
-          next = client_ellipsize_title (c->tabs[c->active_tab], budget);
+          next = client_ellipsize_title (full[c->active_tab], budget);
           g_free (shown[c->active_tab]);
           shown[c->active_tab] = next;
           shown_width[c->active_tab] =
@@ -529,13 +575,13 @@ client_render_tabbar (GString *out, Client *c)
           gchar *next;
           if (!visible[i] || i == c->active_tab)
             continue;
-          orig_width = client_visible_width (c->tabs[i]);
+          orig_width = client_visible_width (full[i]);
           if (shown_width[i] >= orig_width)
             continue;
           new_max = shown_width[i] + slack;
           if (new_max > orig_width)
             new_max = orig_width;
-          next = client_ellipsize_title (c->tabs[i], new_max);
+          next = client_ellipsize_title (full[i], new_max);
           slack -= client_visible_width (next) - shown_width[i];
           g_free (shown[i]);
           shown[i] = next;
@@ -575,8 +621,12 @@ client_render_tabbar (GString *out, Client *c)
 
 done:
   for (i = 0; i < c->n_tabs; i++)
-    g_free (shown[i]);
+    {
+      g_free (shown[i]);
+      g_free (full[i]);
+    }
   g_free (shown);
+  g_free (full);
   g_free (shown_width);
   g_free (visible);
 }
@@ -1078,12 +1128,53 @@ client_end_cb (gpointer user_data)
     client_quit (c, "Connection closed.", 1);
 }
 
+/* Re-render only the tab bar (and cursor), e.g. on entering or
+ * leaving jump mode, without waiting for a server frame. */
+static void
+client_rerender_tabbar (Client *c)
+{
+  GString *out;
+  if (!c->attached)
+    return;
+  out = g_string_new ("");
+  client_render_tabbar (out, c);
+  client_move_cursor (out, c);
+  client_write (out->str, out->len);
+  g_string_free (out, TRUE);
+}
+
+static void
+client_send_goto (Client *c, gint n_1based)
+{
+  gchar *text = g_strdup_printf ("GOTO %d\n", n_1based);
+  terminal_share_frame_writer_queue_text (c->writer, text);
+  g_free (text);
+}
+
+static void
+client_forward_bytes (Client *c, const gchar *data, gsize len)
+{
+  GString *frame;
+  if (len == 0)
+    return;
+  frame = g_string_new ("INPUT ");
+  g_string_append_len (frame, data, len);
+  terminal_share_frame_writer_queue (c->writer, frame->str, frame->len);
+  g_string_free (frame, TRUE);
+}
+
 static gboolean
 client_stdin_cb (GIOChannel *source, GIOCondition condition,
                  gpointer user_data)
 {
   Client *c = user_data;
   gchar buf[4096];
+  /* Combined input: any escape-sequence bytes held over from the
+   * previous read, then this read. */
+  gchar input[4096 + 128];
+  gsize total = 0;
+  gsize i = 0;
+  GString *forward;
   ssize_t n;
   (void) source;
   if ((condition & (G_IO_HUP | G_IO_ERR)) != 0)
@@ -1097,26 +1188,124 @@ client_stdin_cb (GIOChannel *source, GIOCondition condition,
       client_quit (c, NULL, 0);
       return FALSE;
     }
-  /* Ctrl+] detaches. It is checked before forwarding so that the
-   * byte never reaches the host shell. */
-  if (memchr (buf, 0x1d, (gsize) n) != NULL)
+  if (c->pending_len > 0)
     {
-      GBytes *frame = terminal_share_encode_frame ("DETACH\n", 7);
-      gsize size;
-      gconstpointer data = g_bytes_get_data (frame, &size);
-      GOutputStream *out =
-          g_io_stream_get_output_stream (G_IO_STREAM (c->conn));
-      g_output_stream_write_all (out, data, size, NULL, NULL, NULL);
-      g_bytes_unref (frame);
-      client_quit (c, NULL, 0);
-      return FALSE;
+      memcpy (input, c->pending, c->pending_len);
+      total = c->pending_len;
+      c->pending_len = 0;
     }
-  {
-    GString *frame = g_string_new ("INPUT ");
-    g_string_append_len (frame, buf, n);
-    terminal_share_frame_writer_queue (c->writer, frame->str, frame->len);
-    g_string_free (frame, TRUE);
-  }
+  memcpy (input + total, buf, (gsize) n);
+  total += (gsize) n;
+  forward = g_string_new ("");
+
+  while (i < total)
+    {
+      guchar b = (guchar) input[i];
+      /* Ctrl+] detaches, in jump mode too. It is checked before
+       * anything else so that the byte never reaches the host
+       * shell; bytes already collected for forwarding in this
+       * read are discarded, as in the pre-jump-mode code. */
+      if (b == 0x1d)
+        {
+          GBytes *frame = terminal_share_encode_frame ("DETACH\n", 7);
+          gsize size;
+          gconstpointer data = g_bytes_get_data (frame, &size);
+          GOutputStream *out =
+              g_io_stream_get_output_stream (G_IO_STREAM (c->conn));
+          g_output_stream_write_all (out, data, size, NULL, NULL, NULL);
+          g_bytes_unref (frame);
+          g_string_free (forward, TRUE);
+          client_quit (c, NULL, 0);
+          return FALSE;
+        }
+      if (c->jump_mode)
+        {
+          if (b == 0x1c)
+            {
+              /* Leader again: cancel, forward nothing. */
+              c->jump_mode = FALSE;
+              client_rerender_tabbar (c);
+              i++;
+              continue;
+            }
+          if (b == 0x1b)
+            {
+              /* Escape sequence (e.g. an arrow key): forward the
+               * whole sequence and cancel jump mode. A lone ESC
+               * cancels and forwards nothing. An escape sequence
+               * split across reads is held in c->pending until
+               * its final byte arrives; a lone ESC as the last
+               * byte of this read is treated as a cancel (a
+               * split sequence whose ESC lands exactly on a read
+               * boundary is misread as a cancel -- accepted,
+               * since interactive keypresses arrive in one read). */
+              if (i + 1 < total
+                  && (input[i + 1] == '[' || input[i + 1] == 'O'))
+                {
+                  gsize j = i + 2;
+                  while (j < total
+                         && !(input[j] >= 0x40 && input[j] <= 0x7e))
+                    j++;
+                  if (j >= total)
+                    {
+                      if (total - i < sizeof (c->pending))
+                        {
+                          memcpy (c->pending, input + i, total - i);
+                          c->pending_len = total - i;
+                        }
+                      break;
+                    }
+                  c->jump_mode = FALSE;
+                  g_string_append_len (forward, input + i, j - i + 1);
+                  client_rerender_tabbar (c);
+                  i = j + 1;
+                  continue;
+                }
+              c->jump_mode = FALSE;
+              client_rerender_tabbar (c);
+              i++;
+              continue;
+            }
+          {
+            gint idx = client_jump_index_for_char ((gchar) b);
+            if (idx >= 0)
+              {
+                if (idx < c->n_tabs)
+                  {
+                    client_send_goto (c, idx + 1);
+                    c->jump_mode = FALSE;
+                    client_rerender_tabbar (c);
+                  }
+                /* Out-of-range index: send no GOTO, stay in jump
+                 * mode, forward nothing -- the user can press
+                 * another index or Esc. */
+                i++;
+                continue;
+              }
+          }
+          /* Any other key: cancel jump mode and forward it, so
+           * an accidental leader press eats no keystroke. */
+          c->jump_mode = FALSE;
+          g_string_append_c (forward, (gchar) b);
+          client_rerender_tabbar (c);
+          i++;
+          continue;
+        }
+      /* Not in jump mode. */
+      if (b == 0x1c)
+        {
+          c->jump_mode = TRUE;
+          client_rerender_tabbar (c);
+          i++;
+          continue;
+        }
+      g_string_append_c (forward, (gchar) b);
+      i++;
+    }
+
+  if (forward->len > 0)
+    client_forward_bytes (c, forward->str, forward->len);
+  g_string_free (forward, TRUE);
   return TRUE;
 }
 

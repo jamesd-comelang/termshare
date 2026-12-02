@@ -817,6 +817,27 @@ share_server_client_frame_cb (const guint8 *data,
             }
         }
     }
+  else if (g_str_has_prefix (text, "GOTO "))
+    {
+      /* Tab-jump: switch the notebook page directly. Do not
+       * forward the key to the host and do not go through the
+       * host's tab accelerators (commented out for Jammy). The
+       * switch-page signal then sends TABBAR + a fresh SYNC via
+       * the existing host-initiated-switch path. <n> is 1-based,
+       * as shown by the client's jump-mode indices. Out of range
+       * (or no attached window): silently ignore -- tabs may
+       * have changed since the TABBAR frame the client used. */
+      gint n = 0;
+      if (server->attached_window != NULL
+          && sscanf (text, "GOTO %d", &n) == 1)
+        {
+          GtkNotebook *notebook =
+              share_window_notebook (server->attached_window);
+          gint n_pages = gtk_notebook_get_n_pages (notebook);
+          if (n >= 1 && n <= n_pages)
+            gtk_notebook_set_current_page (notebook, n - 1);
+        }
+    }
   else if (g_str_has_prefix (text, "DETACH"))
     {
       share_server_detach_session (server, TRUE);

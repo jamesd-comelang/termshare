@@ -55,10 +55,13 @@ internal window id directly. The client renders the whole window:
 The menu is display-only: the remote has no mouse or menu
 interaction and cannot reach the share toggle. Sharing stays
 host-controlled. The toolbar is omitted in this prototype (its icons
-have no character-cell form). Ctrl+] detaches; everything else is
-forwarded verbatim to the host tab, so arrows and Ctrl-C work as
-locally. Detaching restores the caller's terminal via the alternate
-screen.
+have no character-cell form). Ctrl+] detaches; Ctrl+\ enters
+tab-jump mode (indices `[1]`, `[2]`, … `[9]`, `[a]`, … on the tab
+bar, up to 35 tabs; press the index to jump, Esc or Ctrl+\ again
+to cancel, any other key cancels and is forwarded). Everything
+else is forwarded verbatim to the host tab, so arrows and Ctrl-C
+work as locally. Detaching restores the caller's terminal via the
+alternate screen.
 
 ## Size rule
 
@@ -85,7 +88,9 @@ a remote resize.
 See `terminal/terminal-share-protocol.h` for the full frame list.
 In short: 4-byte big-endian length frames over the Unix socket.
 Client sends `LIST`, `ATTACH <window-id>`, `INPUT <raw bytes>`,
-`RESIZE <cols> <rows>` (total client size, chrome included) and
+`RESIZE <cols> <rows>` (total client size, chrome included),
+`GOTO <n>` (1-based tab index from tab-jump mode; the server
+validates it and silently ignores an out-of-range index) and
 `DETACH`. The server sends `WELCOME`, `LIST`, `SYNC` (full grid +
 tab bar), `UPDATE` (only changed rows + cursor), `SIZE`, `TABBAR`,
 `BUSY`, `ERROR` and `BYE`. One client at a time: a second connection

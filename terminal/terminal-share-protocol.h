@@ -30,6 +30,13 @@
  *   INPUT <raw bytes>          (no trailing newline; the frame length
  *                               delimits the bytes, so NULs survive)
  *   RESIZE <cols> <rows>\n     (client terminal size, chrome included)
+ *   GOTO <n>\n                 (tab-jump: switch to tab <n>, 1-based,
+ *                               as shown by the client's jump-mode
+ *                               indices; the server validates
+ *                               1 <= n <= page count and silently
+ *                               ignores an out-of-range index, which
+ *                               can happen if tabs changed since the
+ *                               TABBAR frame the client used)
  *   DETACH\n
  *
  * Server -> client:
