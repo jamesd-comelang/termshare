@@ -2,7 +2,7 @@ name: Package DEB (Jammy)
 
 on:
   push:
-    branches: [termshare/jammy-deb]
+    branches: [master]
   pull_request:
   workflow_dispatch:
 
