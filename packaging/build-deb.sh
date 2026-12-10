@@ -22,7 +22,18 @@ if [ ! -f "meson.build" ] || [ ! -f "terminal/meson.build" ]; then
   exit 1
 fi
 
-VERSION="${TERMSHARE_VERSION:-$(grep -m1 "version :" meson.build | sed -E "s/.*'([^']+)'.*/\1/")}"
+BASE_VERSION="$(grep -m1 "version :" meson.build | sed -E "s/.*'([^']+)'.*/\1/")"
+if [ -n "${TERMSHARE_VERSION:-}" ]; then
+  VERSION="$TERMSHARE_VERSION"
+elif COMMIT_DATE="$(git log -1 --format=%cs HEAD 2>/dev/null)" && COMMIT="$(git rev-parse --short HEAD 2>/dev/null)"; then
+  # Stamp the commit into the version, e.g. 1.2.0-dev+20261202.b73e46b:
+  # it identifies exactly which build a .deb came from, and it sorts
+  # newer than a plain 1.2.0-dev, so installing a new build over an old
+  # one is an upgrade even for apt/the GUI installer, not a no-op.
+  VERSION="${BASE_VERSION}+${COMMIT_DATE//-/}.${COMMIT}"
+else
+  VERSION="$BASE_VERSION"
+fi
 ARCH="$(dpkg --print-architecture)"
 BUILD_DIR="${BUILD_DIR:-build-deb}"
 STAGING="$(pwd)/packaging/staging"
