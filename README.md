@@ -21,7 +21,9 @@ Development builds from master, as .deb packages:
 The 22.04 build also runs on 24.04; the 24.04 build does not run
 on 22.04. Every master push replaces these packages; the
 [release page](https://github.com/jamesd-comelang/termshare/releases/tag/dev-latest)
-names the exact commit. Install with
+names the exact commit and also carries the same packages under
+versioned filenames (`termshare_1.2.0-dev+<date>.<commit>-ubuntu<version>_amd64.deb`)
+that identify the build. Install with
 `sudo apt install ./<file>.deb` or `sudo dpkg -i <file>.deb`.
 
 ### Remote session sharing (prototype)

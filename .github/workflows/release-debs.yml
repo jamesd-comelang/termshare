@@ -2,11 +2,14 @@ name: Release DEBs
 
 # Publishes both .deb builds to a rolling "dev-latest" GitHub
 # Release on every master push, so the README download links are
-# stable URLs instead of expiring CI artifacts. Asset names are
-# fixed for that reason; the .deb Version field still carries the
-# date+commit stamp (packaging/build-deb.sh), so installers see
-# each new build as an upgrade, and the release title/notes name
-# the exact commit.
+# stable URLs instead of expiring CI artifacts. Each build is
+# published under two names, same file: a fixed name
+# (termshare-ubuntu-<version>_amd64.deb) for the stable README
+# links, and a versioned name carrying the date+commit stamp
+# (termshare_1.2.0-dev+YYYYMMDD.<sha>-ubuntu<version>_amd64.deb)
+# so a downloaded file identifies its build. The .deb Version
+# field carries the same stamp, so installers see each new build
+# as an upgrade.
 
 on:
   push:
@@ -28,8 +31,10 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-24.04
+            ubuntu: "24.04"
             asset: termshare-ubuntu-24.04_amd64.deb
           - runner: ubuntu-22.04
+            ubuntu: "22.04"
             asset: termshare-ubuntu-22.04_amd64.deb
     runs-on: ${{ matrix.runner }}
     steps:
@@ -57,13 +62,18 @@ jobs:
       - name: Build .deb
         run: |
           packaging/build-deb.sh packaging/out
-          cp packaging/out/*.deb "${{ matrix.asset }}"
+          deb=$(ls packaging/out/*.deb)
+          base=$(basename "$deb" _amd64.deb)
+          mkdir -p assets-out
+          cp "$deb" "assets-out/${{ matrix.asset }}"
+          cp "$deb" "assets-out/${base}-ubuntu${{ matrix.ubuntu }}_amd64.deb"
+          ls -la assets-out
 
-      - name: Upload .deb
+      - name: Upload .debs
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}
+          path: assets-out/*.deb
           if-no-files-found: error
 
   release:
@@ -90,6 +100,9 @@ jobs:
 
           - termshare-ubuntu-24.04_amd64.deb: built on Ubuntu 24.04.
           - termshare-ubuntu-22.04_amd64.deb: built on Ubuntu 22.04; also runs on 24.04.
+          - The termshare_1.2.0-dev+...-ubuntu<version>_amd64.deb files
+            are the same packages under versioned names that identify
+            the build; the fixed names above are the stable links.
 
           The 24.04 build does not run on 22.04. Install with
           sudo apt install ./<file>.deb or sudo dpkg -i <file>.deb." \
