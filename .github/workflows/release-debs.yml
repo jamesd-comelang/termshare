@@ -10,7 +10,7 @@ name: Release DEBs
 
 on:
   push:
-    branches: [master, termshare/release-links]
+    branches: [master]
   workflow_dispatch:
 
 permissions:
