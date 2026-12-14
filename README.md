@@ -9,6 +9,21 @@ addition: remote session sharing. It keeps the upstream feature set
 transparent backgrounds, and more — and is based on the Vte terminal
 widget library, just like gnome-terminal.
 
+### Download
+
+Development builds from master, as .deb packages:
+
+- Ubuntu 24.04:
+  [termshare-ubuntu-24.04_amd64.deb](https://github.com/jamesd-comelang/termshare/releases/download/dev-latest/termshare-ubuntu-24.04_amd64.deb)
+- Ubuntu 22.04:
+  [termshare-ubuntu-22.04_amd64.deb](https://github.com/jamesd-comelang/termshare/releases/download/dev-latest/termshare-ubuntu-22.04_amd64.deb)
+
+The 22.04 build also runs on 24.04; the 24.04 build does not run
+on 22.04. Every master push replaces these packages; the
+[release page](https://github.com/jamesd-comelang/termshare/releases/tag/dev-latest)
+names the exact commit. Install with
+`sudo apt install ./<file>.deb` or `sudo dpkg -i <file>.deb`.
+
 ### Remote session sharing (prototype)
 
 Share a running termshare window inside another ordinary terminal
