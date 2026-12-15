@@ -676,16 +676,37 @@ done:
   g_free (visible);
 }
 
+/* First host grid row shown on screen. Normally 0: the size rule
+ * shrinks the host grid to fit a smaller remote. But the host user
+ * can enlarge the grid beyond the remote terminal while attached
+ * (their resize wins), and the first SYNC can also arrive before
+ * the resize round-trip. In that case the bottom lines are the
+ * ones that matter -- prompt and latest output -- so the top
+ * lines scroll off instead of the bottom being cut. */
+static glong
+client_first_visible_row (Client *c)
+{
+  glong visible = c->client_rows - TERMSHARE_CHROME_ROWS;
+  if (visible < 0)
+    visible = 0;
+  if (c->grid_rows > visible)
+    return c->grid_rows - visible;
+  return 0;
+}
+
 static void
 client_move_cursor (GString *out, Client *c)
 {
+  glong first = client_first_visible_row (c);
+  glong screen_row = TERMSHARE_CHROME_ROWS + (c->cursor_row - first);
   if (c->grid_cols > 0 && c->grid_rows > 0
       && c->cursor_col < c->grid_cols
+      && c->cursor_row >= first
       && c->cursor_row < c->grid_rows
-      && (TERMSHARE_CHROME_ROWS + c->cursor_row) < c->client_rows)
+      && screen_row < c->client_rows)
     {
       g_string_append_printf (out, "\e[%ld;%ldH\e[?25h",
-                              TERMSHARE_CHROME_ROWS + c->cursor_row + 1,
+                              screen_row + 1,
                               c->cursor_col + 1);
     }
   else
@@ -698,7 +719,7 @@ static void
 client_render_full (Client *c)
 {
   GString *out = g_string_new ("");
-  glong i;
+  glong i, first = client_first_visible_row (c);
 
   if (!c->attached)
     {
@@ -708,9 +729,9 @@ client_render_full (Client *c)
   client_render_menu (out, c);
   client_render_indicator (out, c);
   client_render_tabbar (out, c);
-  for (i = 0; i < c->grid_rows; i++)
+  for (i = first; i < c->grid_rows; i++)
     {
-      glong row = TERMSHARE_CHROME_ROWS + i;
+      glong row = TERMSHARE_CHROME_ROWS + (i - first);
       if (row >= c->client_rows)
         break;
       client_render_row_text (out, row,
@@ -1114,10 +1135,17 @@ client_frame_cb (const guint8 *data, gsize len, gpointer user_data)
               row = atol (lines[i] + 4);
               if (row >= 0 && row < c->grid_rows)
                 {
+                  glong first = client_first_visible_row (c);
                   g_free (c->grid[row]);
                   c->grid[row] = g_strdup (tab + 1);
-                  client_render_row_text (out, TERMSHARE_CHROME_ROWS + row,
-                                          tab + 1, c->grid_cols);
+                  /* Rows above the visible window are scrolled
+                   * off (host grid taller than this terminal);
+                   * keep the stored copy current but do not
+                   * render them. */
+                  if (row >= first)
+                    client_render_row_text (
+                        out, TERMSHARE_CHROME_ROWS + (row - first),
+                        tab + 1, c->grid_cols);
                   changed = TRUE;
                 }
             }

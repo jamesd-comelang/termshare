@@ -80,8 +80,9 @@ On disconnect, the host grid is restored to its pre-attach size,
 unless the host user resized locally while the remote was attached,
 in which case their resize wins and no restore happens. If the host
 user enlarges the grid beyond the remote terminal while attached,
-the client crops to its own size; that is a host-owner override, not
-a remote resize.
+the client crops to its own size from the top: the bottom lines
+(prompt and latest output) stay visible and the top lines scroll
+off. That is a host-owner override, not a remote resize.
 
 ## Protocol
 
