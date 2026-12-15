@@ -46,22 +46,36 @@ or EOF exits without attaching. `attach <window-id>` still takes an
 internal window id directly. The client renders the whole window:
 
 ```
- File  Edit  View  Terminal  Tabs  Help      (dim, display-only)
+ File  Edit  View  Terminal  Tabs  Help      (dim; menu mode below)
  ─────────────────────────────────────          (green while attached)
  tab1 | tab2* | tab3
  $ shared grid...
 ```
 
-The menu is display-only: the remote has no mouse or menu
-interaction and cannot reach the share toggle. Sharing stays
-host-controlled. The toolbar is omitted in this prototype (its icons
-have no character-cell form). Ctrl+] detaches; Ctrl+\ enters
-tab-jump mode (indices `[1]`, `[2]`, … `[9]`, `[a]`, … on the tab
-bar, up to 35 tabs; press the index to jump, Esc or Ctrl+\ again
-to cancel, any other key cancels and is forwarded). Everything
-else is forwarded verbatim to the host tab, so arrows and Ctrl-C
-work as locally. Detaching restores the caller's terminal via the
-alternate screen.
+The toolbar is omitted in this prototype (its icons have no
+character-cell form). Ctrl+] detaches; Ctrl+\ enters tab-jump
+mode (indices `[1]`, `[2]`, … `[9]`, `[a]`, … on the tab bar, up
+to 35 tabs; press the index to jump, Esc to cancel, any other key
+cancels and is forwarded). Everything else is forwarded verbatim
+to the host tab, so arrows and Ctrl-C work as locally. Detaching
+restores the caller's terminal via the alternate screen.
+
+Ctrl+\ again while in tab-jump mode enters menu mode: the client
+fetches the host window's menu structure and navigates it modally
+by keyboard — Left/Right switch top-level menu (Right also
+descends into a submenu, Left ascends), Up/Down move within the
+open menu skipping separators and disabled items, Enter descends
+or activates the item on the host, index keys (`[1]`, `[2]`, …
+counting selectable items only) choose directly, Esc ascends or
+leaves, Ctrl+\ leaves, Ctrl+] still detaches. Unrecognised keys
+are ignored, never forwarded. The submenu renders as an overlay
+under the selected menu title, with check marks, mnemonic
+underlines, and `>` on submenu items. Items that open dialogs
+(Preferences, Set Title, About) open them on the host. The Share
+Terminal toggle is shown disabled and cannot be activated
+remotely; sharing stays host-controlled. Against an old server
+without menu support, menu mode simply does not open and the
+session stays attached.
 
 ## Size rule
 
@@ -91,10 +105,14 @@ In short: 4-byte big-endian length frames over the Unix socket.
 Client sends `LIST`, `ATTACH <window-id>`, `INPUT <raw bytes>`,
 `RESIZE <cols> <rows>` (total client size, chrome included),
 `GOTO <n>` (1-based tab index from tab-jump mode; the server
-validates it and silently ignores an out-of-range index) and
-`DETACH`. The server sends `WELCOME`, `LIST`, `SYNC` (full grid +
-tab bar), `UPDATE` (only changed rows + cursor), `SIZE`, `TABBAR`,
-`BUSY`, `ERROR` and `BYE`. One client at a time: a second connection
+validates it and silently ignores an out-of-range index),
+`MENU` (request the attached window's menu structure),
+`MENU-ACTIVATE <path>\t<label>` (activate a menu item; the server
+revalidates path and label and silently does nothing on mismatch)
+and `DETACH`. The server sends `WELCOME`, `LIST`, `SYNC` (full
+grid + tab bar), `UPDATE` (only changed rows + cursor), `SIZE`,
+`TABBAR`, `MENU` (the menu tree as `ITEM`/`SEP` lines with
+dot-separated paths), `BUSY`, `ERROR` and `BYE`. One client at a time: a second connection
 gets `BUSY` and is closed. Reconnecting is a fresh `ATTACH` plus a
 full `SYNC`; disconnecting (EOF, DETACH, or sharing off) never
 signals the host PTY.

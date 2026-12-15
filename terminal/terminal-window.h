@@ -217,6 +217,17 @@ terminal_window_get_toolbar_height (TerminalWindow *window);
 void
 terminal_window_update_goto_accels (TerminalWindow *window);
 
+/* Remote menu access (termshare MENU / MENU-ACTIVATE). The
+ * snapshot is the complete MENU frame payload; activation
+ * revalidates path and label against the current menus. */
+gchar *
+terminal_window_share_menu_snapshot (TerminalWindow *window);
+
+gboolean
+terminal_window_share_menu_activate (TerminalWindow *window,
+                                     const gchar *path,
+                                     const gchar *label);
+
 XfceGtkActionEntry *
 terminal_window_get_action_entry (TerminalWindow *window,
                                   TerminalWindowAction action);

@@ -37,6 +37,26 @@
  *                               ignores an out-of-range index, which
  *                               can happen if tabs changed since the
  *                               TABBAR frame the client used)
+ *   MENU\n                     (remote menu access: request the
+ *                               attached window's menu structure;
+ *                               answered by one MENU frame below.
+ *                               An old server replies ERROR Unknown
+ *                               command; the client treats ERROR
+ *                               while awaiting a menu as "menu
+ *                               unavailable" and stays attached)
+ *   MENU-ACTIVATE <path>\t<label>\n
+ *                              (activate the menu item at <path>
+ *                               in the attached window; <label> is
+ *                               the snapshot label with mnemonic
+ *                               markers stripped. The server
+ *                               revalidates path, visibility,
+ *                               sensitivity and label against the
+ *                               current menus and silently does
+ *                               nothing on any mismatch; it never
+ *                               replies, so a stale activation
+ *                               cannot error the client. The Share
+ *                               Terminal toggle is never remotely
+ *                               activatable)
  *   DETACH\n
  *
  * Server -> client:
@@ -57,6 +77,24 @@
  *     (zero or more ROW lines; no ROW lines means cursor-only move)
  *   SIZE <cols> <rows>\n       (grid size changed; a SYNC follows)
  *   TABBAR <active-index> <close-buttons 0/1>\t<title>...\n
+ *   MENU\n                     (menu structure of the attached
+ *                               window, in reply to MENU; the whole
+ *                               tree in one frame, depth-first)
+ *   ITEM <path>\t<sensitive 0/1>\t<checked -1/0/1>\t<submenu 0/1>\t<label>\n
+ *   SEP <path>\n
+ *   END\n                      (<path> is dot-separated indices
+ *                               among visible siblings, separators
+ *                               included: top-level menus are 0, 1,
+ *                               2, ..., their items 0.0, 0.1, ...,
+ *                               deeper 2.5.1. <label> is last, may
+ *                               contain spaces, is sanitized of
+ *                               tabs/newlines, and keeps mnemonic
+ *                               markers: `_x` marks x as the
+ *                               mnemonic, `__` is a literal
+ *                               underscore. checked is -1 for a
+ *                               non-check item, else 0/1. The Share
+ *                               Terminal toggle is reported
+ *                               sensitive=0)
  *   BUSY\n
  *   ERROR <message>\n
  *   BYE <reason>\n

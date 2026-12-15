@@ -31,15 +31,20 @@
  * the caller's terminal exactly. Ctrl+] detaches. Ctrl+\ (0x1c)
  * enters tab-jump mode: the tab bar shows an index on each tab
  * ([1], [2], ..., [9], [a], ... up to 35 tabs) and the next
- * index key jumps to that tab (GOTO); Esc or Ctrl+\ again cancels,
- * and any other key cancels and is forwarded to the host, so an
- * accidental leader press eats no keystroke. Everything else
- * typed is forwarded verbatim to the host tab, so arrows, Ctrl-C and
- * so on behave as they do locally; the host menu is rendered dim
- * and is not interactive, and the remote cannot toggle sharing.
+ * index key jumps to that tab (GOTO); Esc cancels, and any other
+ * key cancels and is forwarded to the host, so an accidental
+ * leader press eats no keystroke. Ctrl+\ again while in jump
+ * mode enters menu mode: the host menu bar is fetched and
+ * navigated modally by keyboard (arrows, Enter, index keys, Esc
+ * to ascend/leave, Ctrl+\ to leave), and Enter activates the
+ * item on the host. The Share Terminal toggle is shown disabled
+ * and cannot be activated remotely; sharing stays host-controlled.
+ * Everything else typed is forwarded verbatim to the host tab, so
+ * arrows, Ctrl-C and so on behave as they do locally.
  *
  * Layout (three chrome rows above the grid):
- *   row 0: menu, dim
+ *   row 0: menu, dim (highlighted title + submenu overlay in
+ *     menu mode)
  *   row 1: indicator, green (this client is connected)
  *   row 2: tab bar, like the host's GtkNotebook strip: padded tabs
  *     separated by │, the active tab bold dark-on-light, inactive
@@ -56,6 +61,22 @@
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
+
+/* One item of the host menu tree fetched in menu mode. Children
+ * of a top-level item are its submenu items; separators have no
+ * label and are never selectable. */
+typedef struct _ClientMenuItem ClientMenuItem;
+struct _ClientMenuItem
+{
+  gchar *path; /* dot-separated indices, e.g. "2.5.1" */
+  gchar *label; /* raw label, mnemonic markers preserved */
+  gboolean separator;
+  gboolean sensitive;
+  gint checked; /* -1 = not a check item, else 0/1 */
+  gboolean has_submenu;
+  GPtrArray *children; /* ClientMenuItem */
+  ClientMenuItem *parent;
+};
 
 typedef struct
 {
@@ -90,8 +111,20 @@ typedef struct
    * forwarded; the next key is an index, Esc, the leader again,
    * Ctrl+] (detach), or a key to cancel-and-forward. */
   gboolean jump_mode;
+  /* Menu mode (Ctrl+\ again while in jump mode): modal keyboard
+   * navigation of the host menu bar. menu_awaiting is set when a
+   * MENU request is sent and cleared when its reply (MENU or
+   * ERROR) arrives, even if the user already left menu mode, so a
+   * late ERROR from an old server is tolerated instead of fatal. */
+  gboolean menu_mode;
+  gboolean menu_awaiting;
+  GPtrArray *menu_roots; /* ClientMenuItem, top-level menus */
+  gint menu_top; /* selected top-level menu index */
+  GArray *menu_stack; /* gint selection index per depth;
+                         depth 0 = selected top menu's items */
+  gint menu_scroll; /* first shown row of the current list */
   /* Bytes of an escape sequence split across two reads, held while
-   * waiting for the rest of the sequence in jump mode. */
+   * waiting for the rest of the sequence in jump/menu mode. */
   gchar pending[128];
   gsize pending_len;
   glong client_cols;
@@ -778,6 +811,651 @@ client_set_tabs (Client *c, gint active, gchar **titles, gint n,
 
 
 /* ------------------------------------------------------------------ */
+/* Menu mode: modal keyboard navigation of the host menu bar          */
+/* ------------------------------------------------------------------ */
+
+/* Entered with Ctrl+\ while already in tab-jump mode, left with
+ * Esc (ascend first in a submenu), Ctrl+\, activation, or a SYNC
+ * frame. Navigation is entirely client-side against the fetched
+ * menu tree; the only round trips are the initial MENU request
+ * and the final MENU-ACTIVATE. Unlike jump mode, menu mode is
+ * modal: unrecognised keys are ignored, never forwarded. */
+
+static void
+client_menu_item_free (ClientMenuItem *item)
+{
+  guint i;
+  if (item == NULL)
+    return;
+  if (item->children != NULL)
+    {
+      for (i = 0; i < item->children->len; i++)
+        client_menu_item_free (g_ptr_array_index (item->children, i));
+      g_ptr_array_free (item->children, TRUE);
+    }
+  g_free (item->path);
+  g_free (item->label);
+  g_free (item);
+}
+
+static void
+client_menu_clear (Client *c)
+{
+  guint i;
+  if (c->menu_roots != NULL)
+    {
+      for (i = 0; i < c->menu_roots->len; i++)
+        client_menu_item_free (g_ptr_array_index (c->menu_roots, i));
+      g_ptr_array_free (c->menu_roots, TRUE);
+      c->menu_roots = NULL;
+    }
+  if (c->menu_stack != NULL)
+    {
+      g_array_free (c->menu_stack, TRUE);
+      c->menu_stack = NULL;
+    }
+  c->menu_top = 0;
+  c->menu_scroll = 0;
+}
+
+static gboolean
+client_menu_item_selectable (ClientMenuItem *item)
+{
+  return !item->separator && item->sensitive;
+}
+
+static gint
+client_menu_first_selectable (GPtrArray *list)
+{
+  guint i;
+  if (list == NULL)
+    return -1;
+  for (i = 0; i < list->len; i++)
+    if (client_menu_item_selectable (g_ptr_array_index (list, i)))
+      return (gint) i;
+  return -1;
+}
+
+/* The list currently shown: children of the selected top menu,
+ * descended by the selection stack. NULL when no structure is
+ * loaded (still awaiting the MENU reply). */
+static GPtrArray *
+client_menu_current_list (Client *c)
+{
+  ClientMenuItem *owner;
+  guint d;
+
+  if (c->menu_roots == NULL || c->menu_stack == NULL
+      || c->menu_top < 0
+      || c->menu_top >= (gint) c->menu_roots->len)
+    return NULL;
+  owner = g_ptr_array_index (c->menu_roots, c->menu_top);
+  for (d = 0; d + 1 < c->menu_stack->len; d++)
+    {
+      gint sel = g_array_index (c->menu_stack, gint, d);
+      if (sel < 0 || sel >= (gint) owner->children->len)
+        return NULL;
+      owner = g_ptr_array_index (owner->children, sel);
+    }
+  return owner->children;
+}
+
+static gint
+client_menu_selection (Client *c)
+{
+  if (c->menu_stack == NULL || c->menu_stack->len == 0)
+    return -1;
+  return g_array_index (c->menu_stack, gint, c->menu_stack->len - 1);
+}
+
+static void
+client_menu_set_selection (Client *c, gint sel)
+{
+  if (c->menu_stack != NULL && c->menu_stack->len > 0)
+    g_array_index (c->menu_stack, gint, c->menu_stack->len - 1) = sel;
+}
+
+/* Strip mnemonic markers: `__` -> `_`, `_x` -> `x`, trailing lone
+ * `_` dropped. Must match the server's stripping exactly, since
+ * the stripped label is sent back for validation. */
+static gchar *
+client_menu_strip_label (const gchar *label)
+{
+  GString *s = g_string_new ("");
+  const gchar *p;
+  for (p = label; *p != '\0'; p++)
+    {
+      if (*p == '_' && p[1] != '\0')
+        {
+          g_string_append_c (s, p[1]);
+          p++;
+        }
+      else if (*p != '_')
+        {
+          g_string_append_c (s, *p);
+        }
+    }
+  return g_string_free (s, FALSE);
+}
+
+/* Display form of a label: markers stripped, the mnemonic
+ * character underlined. */
+static gchar *
+client_menu_display_label (const gchar *label)
+{
+  GString *s = g_string_new ("");
+  const gchar *p;
+  for (p = label; *p != '\0'; p++)
+    {
+      if (*p == '_' && p[1] == '_')
+        {
+          g_string_append_c (s, '_');
+          p++;
+        }
+      else if (*p == '_' && p[1] != '\0')
+        {
+          /* Underline one UTF-8 character. */
+          const gchar *next = g_utf8_next_char (p + 1);
+          g_string_append (s, "\e[4m");
+          g_string_append_len (s, p + 1, next - (p + 1));
+          g_string_append (s, "\e[24m");
+          p = next - 1;
+        }
+      else if (*p != '_')
+        {
+          g_string_append_c (s, *p);
+        }
+    }
+  return g_string_free (s, FALSE);
+}
+
+/* Append text (may contain SGR) truncated to max_cells visible
+ * cells, never cutting inside an escape sequence or a wide
+ * character. Returns the visible cells appended. */
+static glong
+client_menu_append_truncated (GString *out, const gchar *text,
+                              glong max_cells)
+{
+  const gchar *p = text;
+  glong cells = 0;
+  while (*p != '\0' && cells < max_cells)
+    {
+      if (p[0] == '\e' && p[1] == '[')
+        {
+          const gchar *q = p + 2;
+          while (*q != '\0' && !(*q >= 0x40 && *q <= 0x7e))
+            q++;
+          if (*q != '\0')
+            q++;
+          g_string_append_len (out, p, q - p);
+          p = q;
+        }
+      else
+        {
+          gunichar ch = g_utf8_get_char (p);
+          const gchar *next = g_utf8_next_char (p);
+          glong w = (ch != (gunichar) -1 && client_char_is_wide (ch))
+                        ? 2
+                        : 1;
+          if (cells + w > max_cells)
+            break;
+          g_string_append_len (out, p, next - p);
+          cells += w;
+          p = next;
+        }
+    }
+  return cells;
+}
+
+static void
+client_menu_render (Client *c)
+{
+  /* Same fixed 256-colour pair as the tab bar, so the overlay is
+   * readable on dark and light remote terminals alike. */
+  const gchar *box_style = "\e[38;5;250;48;5;240m";
+  const gchar *sel_style = "\e[1;38;5;240;48;5;250m";
+  const gchar *dis_style = "\e[2;38;5;245;48;5;240m";
+  GString *out;
+  GPtrArray *list;
+  glong *title_x;
+  glong x = 0, box_left, box_width, inner, avail;
+  gint sel, i, shown;
+  guint t;
+
+  if (!c->attached || !c->menu_mode || c->menu_roots == NULL
+      || c->menu_roots->len == 0)
+    return;
+
+  /* Full re-render first, then the overlay on top: switching
+   * menus or ascending can shrink the box, and this is the
+   * simple way to leave no stale overlay rows behind. */
+  client_render_full (c);
+  out = g_string_new ("");
+
+  /* Menu row: top-level titles, selected highlighted, others dim.
+   * Cell layout matches TERMSHARE_MENU_TEXT (" File  Edit  ...")
+   * so the row does not jump when menu mode opens. */
+  title_x = g_new0 (glong, c->menu_roots->len);
+  g_string_append (out, "\e[1;1H\e[K");
+  for (t = 0; t < c->menu_roots->len; t++)
+    {
+      ClientMenuItem *top = g_ptr_array_index (c->menu_roots, t);
+      gchar *display = client_menu_display_label (top->label);
+      gchar *plain = client_menu_strip_label (top->label);
+      glong cell_width = client_visible_width (plain) + 2;
+      title_x[t] = x;
+      g_string_append (out, (gint) t == c->menu_top
+                                ? "\e[1;7m"
+                                : "\e[2m");
+      g_string_append_c (out, ' ');
+      client_menu_append_truncated (
+          out, display,
+          MAX (0, c->client_cols - x - 1));
+      g_string_append (out, " \e[0m");
+      x += cell_width;
+      g_free (display);
+      g_free (plain);
+    }
+
+  list = client_menu_current_list (c);
+  if (list == NULL || list->len == 0)
+    {
+      g_string_append (out, "\e[?25l");
+      client_write (out->str, out->len);
+      g_string_free (out, TRUE);
+      g_free (title_x);
+      return;
+    }
+
+  /* Box geometry: width from the widest item, clamped to the
+   * terminal; left edge under the selected title, clamped so the
+   * box fits. */
+  inner = 0;
+  for (t = 0; t < list->len; t++)
+    {
+      ClientMenuItem *item = g_ptr_array_index (list, t);
+      gchar *plain;
+      glong w;
+      if (item->separator)
+        continue;
+      plain = client_menu_strip_label (item->label);
+      /* "[n] " + check + label + optional submenu marker */
+      w = 4 + 2 + client_visible_width (plain)
+          + (item->has_submenu ? 2 : 0);
+      inner = MAX (inner, w);
+      g_free (plain);
+    }
+  box_width = MIN (inner + 2, MAX (1, c->client_cols));
+  inner = box_width - 2;
+  box_left = title_x[c->menu_top];
+  if (box_left + box_width > c->client_cols)
+    box_left = MAX (0, c->client_cols - box_width);
+  g_free (title_x);
+
+  /* Vertical window around the selection. */
+  sel = client_menu_selection (c);
+  avail = MAX (1, c->client_rows - 1);
+  if (sel >= 0)
+    {
+      if (sel < c->menu_scroll)
+        c->menu_scroll = sel;
+      if (sel >= c->menu_scroll + avail)
+        c->menu_scroll = sel - (gint) avail + 1;
+    }
+  c->menu_scroll = CLAMP (c->menu_scroll, 0,
+                          MAX (0, (gint) list->len - (gint) avail));
+
+  shown = 0;
+  for (i = c->menu_scroll;
+       i < (gint) list->len && shown < avail; i++, shown++)
+    {
+      ClientMenuItem *item = g_ptr_array_index (list, i);
+      glong row = 1 + shown;
+      g_string_append_printf (out, "\e[%ld;%ldH", row + 1,
+                              box_left + 1);
+      if (item->separator)
+        {
+          glong j;
+          g_string_append (out, box_style);
+          for (j = 0; j < box_width; j++)
+            g_string_append (out, "─");
+          g_string_append (out, "\e[0m");
+          continue;
+        }
+      {
+        const gchar *style = i == sel ? sel_style
+                             : !item->sensitive ? dis_style
+                                                : box_style;
+        gchar *display = client_menu_display_label (item->label);
+        GString *content = g_string_new ("");
+        glong cells, pad;
+        gint ordinal = -1;
+        guint k;
+
+        if (client_menu_item_selectable (item))
+          {
+            ordinal = 0;
+            for (k = 0; k < (guint) i; k++)
+              if (client_menu_item_selectable (
+                      g_ptr_array_index (list, k)))
+                ordinal++;
+          }
+        if (ordinal >= 0 && client_jump_index_char (ordinal) != '\0')
+          g_string_append_printf (content, "[%c] ",
+                                  client_jump_index_char (ordinal));
+        else
+          g_string_append (content, "    ");
+        g_string_append (content, item->checked == 1 ? "✓ " : "  ");
+        g_string_append (content, display);
+        g_free (display);
+
+        g_string_append (out, style);
+        g_string_append_c (out, ' ');
+        cells = client_menu_append_truncated (out, content->str,
+                                              inner);
+        g_string_free (content, TRUE);
+        pad = inner - cells;
+        if (item->has_submenu && pad >= 1)
+          {
+            glong j;
+            for (j = 0; j < pad - 1; j++)
+              g_string_append_c (out, ' ');
+            g_string_append_c (out, '>');
+          }
+        else
+          {
+            glong j;
+            for (j = 0; j < pad; j++)
+              g_string_append_c (out, ' ');
+          }
+        g_string_append (out, " \e[0m");
+      }
+    }
+
+  g_string_append (out, "\e[?25l");
+  client_write (out->str, out->len);
+  g_string_free (out, TRUE);
+}
+
+/* Leave menu mode. With rerender, the stored grid is redrawn so
+ * the overlay disappears; SYNC handling passes FALSE because the
+ * SYNC render follows immediately. menu_awaiting is deliberately
+ * left alone: a MENU/ERROR reply may still be in flight. */
+static void
+client_menu_exit (Client *c, gboolean rerender)
+{
+  c->menu_mode = FALSE;
+  client_menu_clear (c);
+  if (rerender && c->attached)
+    client_render_full (c);
+}
+
+static void
+client_menu_enter (Client *c)
+{
+  c->jump_mode = FALSE;
+  c->menu_mode = TRUE;
+  if (!c->menu_awaiting)
+    {
+      terminal_share_frame_writer_queue_text (c->writer, "MENU\n");
+      c->menu_awaiting = TRUE;
+    }
+  /* Clear the jump indices from the tab bar while waiting. */
+  client_render_full (c);
+}
+
+/* Parse a MENU frame payload into the item tree and enter the
+ * initial navigation state. Returns FALSE on an empty/garbled
+ * structure (caller exits menu mode). */
+static gboolean
+client_menu_parse (Client *c, gchar **lines, gsize n_lines)
+{
+  GHashTable *by_path;
+  gsize i;
+
+  client_menu_clear (c);
+  c->menu_roots = g_ptr_array_new ();
+  by_path = g_hash_table_new (g_str_hash, g_str_equal);
+
+  for (i = 1; i < n_lines; i++)
+    {
+      ClientMenuItem *item;
+      gchar *path = NULL;
+
+      if (g_strcmp0 (lines[i], "END") == 0)
+        break;
+      item = g_new0 (ClientMenuItem, 1);
+      item->checked = -1;
+      item->sensitive = TRUE;
+      item->children = g_ptr_array_new ();
+
+      if (g_str_has_prefix (lines[i], "SEP "))
+        {
+          item->separator = TRUE;
+          item->sensitive = FALSE;
+          path = g_strdup (lines[i] + 4);
+          item->label = g_strdup ("");
+        }
+      else if (g_str_has_prefix (lines[i], "ITEM "))
+        {
+          gchar **f = g_strsplit (lines[i] + 5, "\t", 5);
+          if (g_strv_length (f) < 5)
+            {
+              g_strfreev (f);
+              client_menu_item_free (item);
+              continue;
+            }
+          path = g_strdup (f[0]);
+          item->sensitive = atoi (f[1]) != 0;
+          item->checked = atoi (f[2]);
+          item->has_submenu = atoi (f[3]) != 0;
+          item->label = g_strdup (f[4]);
+          g_strfreev (f);
+        }
+      else
+        {
+          client_menu_item_free (item);
+          continue;
+        }
+      item->path = path;
+
+      {
+        gchar *dot = strrchr (path, '.');
+        ClientMenuItem *parent = NULL;
+        if (dot != NULL)
+          {
+            gchar *parent_path = g_strndup (path, dot - path);
+            parent = g_hash_table_lookup (by_path, parent_path);
+            g_free (parent_path);
+          }
+        item->parent = parent;
+        if (parent != NULL)
+          g_ptr_array_add (parent->children, item);
+        else
+          g_ptr_array_add (c->menu_roots, item);
+        g_hash_table_insert (by_path, item->path, item);
+      }
+    }
+  g_hash_table_destroy (by_path);
+
+  if (c->menu_roots->len == 0)
+    return FALSE;
+
+  c->menu_top = 0;
+  c->menu_stack = g_array_new (FALSE, FALSE, sizeof (gint));
+  {
+    ClientMenuItem *top = g_ptr_array_index (c->menu_roots, 0);
+    gint sel = client_menu_first_selectable (top->children);
+    g_array_append_val (c->menu_stack, sel);
+  }
+  c->menu_scroll = 0;
+  return TRUE;
+}
+
+static void
+client_menu_reset_to_top (Client *c)
+{
+  ClientMenuItem *top;
+  gint sel;
+  if (c->menu_stack != NULL)
+    g_array_set_size (c->menu_stack, 0);
+  else
+    c->menu_stack = g_array_new (FALSE, FALSE, sizeof (gint));
+  top = g_ptr_array_index (c->menu_roots, c->menu_top);
+  sel = client_menu_first_selectable (top->children);
+  g_array_append_val (c->menu_stack, sel);
+  c->menu_scroll = 0;
+}
+
+static void
+client_menu_descend (Client *c, ClientMenuItem *item)
+{
+  gint sel = client_menu_first_selectable (item->children);
+  g_array_append_val (c->menu_stack, sel);
+  c->menu_scroll = 0;
+  client_menu_render (c);
+}
+
+static void
+client_menu_activate_item (Client *c, ClientMenuItem *item)
+{
+  gchar *label = client_menu_strip_label (item->label);
+  gchar *frame = g_strdup_printf ("MENU-ACTIVATE %s\t%s\n",
+                                  item->path, label);
+  terminal_share_frame_writer_queue_text (c->writer, frame);
+  g_free (frame);
+  g_free (label);
+  client_menu_exit (c, TRUE);
+}
+
+/* Enter/index on an item: descend into its submenu, or activate
+ * it on the host and leave menu mode. */
+static void
+client_menu_choose (Client *c, ClientMenuItem *item)
+{
+  if (item->has_submenu && item->children->len > 0)
+    client_menu_descend (c, item);
+  else if (!item->has_submenu)
+    client_menu_activate_item (c, item);
+  /* A submenu item with no children in the snapshot (depth cap)
+   * does nothing. */
+}
+
+static void
+client_menu_move (Client *c, gint delta)
+{
+  GPtrArray *list = client_menu_current_list (c);
+  gint sel, n, i;
+  if (list == NULL || list->len == 0)
+    return;
+  if (client_menu_first_selectable (list) < 0)
+    return;
+  n = (gint) list->len;
+  sel = client_menu_selection (c);
+  for (i = 0; i < n; i++)
+    {
+      sel = (sel + delta + n) % n;
+      if (client_menu_item_selectable (
+              g_ptr_array_index (list, sel)))
+        break;
+    }
+  client_menu_set_selection (c, sel);
+  client_menu_render (c);
+}
+
+static void
+client_menu_left (Client *c)
+{
+  gint n;
+  if (c->menu_roots == NULL || c->menu_roots->len == 0)
+    return;
+  if (c->menu_stack != NULL && c->menu_stack->len > 1)
+    {
+      g_array_set_size (c->menu_stack, c->menu_stack->len - 1);
+      c->menu_scroll = 0;
+      client_menu_render (c);
+      return;
+    }
+  n = (gint) c->menu_roots->len;
+  c->menu_top = (c->menu_top - 1 + n) % n;
+  client_menu_reset_to_top (c);
+  client_menu_render (c);
+}
+
+static void
+client_menu_right (Client *c)
+{
+  GPtrArray *list = client_menu_current_list (c);
+  gint sel = client_menu_selection (c), n;
+  if (c->menu_roots == NULL || c->menu_roots->len == 0)
+    return;
+  if (list != NULL && sel >= 0 && sel < (gint) list->len)
+    {
+      ClientMenuItem *item = g_ptr_array_index (list, sel);
+      if (item->has_submenu && item->children->len > 0)
+        {
+          client_menu_descend (c, item);
+          return;
+        }
+    }
+  n = (gint) c->menu_roots->len;
+  c->menu_top = (c->menu_top + 1) % n;
+  client_menu_reset_to_top (c);
+  client_menu_render (c);
+}
+
+static void
+client_menu_escape (Client *c)
+{
+  if (c->menu_stack != NULL && c->menu_stack->len > 1)
+    {
+      g_array_set_size (c->menu_stack, c->menu_stack->len - 1);
+      c->menu_scroll = 0;
+      client_menu_render (c);
+    }
+  else
+    {
+      client_menu_exit (c, TRUE);
+    }
+}
+
+static void
+client_menu_enter_key (Client *c)
+{
+  GPtrArray *list = client_menu_current_list (c);
+  gint sel = client_menu_selection (c);
+  if (list == NULL || sel < 0 || sel >= (gint) list->len)
+    return;
+  client_menu_choose (c, g_ptr_array_index (list, sel));
+}
+
+static void
+client_menu_index_key (Client *c, gint ordinal)
+{
+  GPtrArray *list = client_menu_current_list (c);
+  guint i;
+  gint seen = 0;
+  if (list == NULL)
+    return;
+  for (i = 0; i < list->len; i++)
+    {
+      ClientMenuItem *item = g_ptr_array_index (list, i);
+      if (!client_menu_item_selectable (item))
+        continue;
+      if (seen == ordinal)
+        {
+          client_menu_set_selection (c, (gint) i);
+          client_menu_choose (c, item);
+          return;
+        }
+      seen++;
+    }
+  /* Out-of-range index: stay in menu mode, do nothing. */
+}
+
+
+
+/* ------------------------------------------------------------------ */
 /* Line parsing helpers (payload is not NUL-terminated)                */
 /* ------------------------------------------------------------------ */
 
@@ -1054,6 +1732,15 @@ client_frame_cb (const guint8 *data, gsize len, gpointer user_data)
     }
   if (len >= 5 && memcmp (data, "ERROR", 5) == 0)
     {
+      if (c->menu_mode || c->menu_awaiting)
+        {
+          /* Menu unavailable (e.g. an old server that does not
+           * know MENU): leave menu mode and stay attached. */
+          c->menu_awaiting = FALSE;
+          if (c->menu_mode)
+            client_menu_exit (c, TRUE);
+          return;
+        }
       text = g_strndup ((const gchar *) data, len);
       g_strchomp (text);
       client_quit (c, (g_str_has_prefix (text, "ERROR ") && text[6] != '\0')
@@ -1084,8 +1771,28 @@ client_frame_cb (const guint8 *data, gsize len, gpointer user_data)
       return;
     }
 
+  if (g_strcmp0 (lines[0], "MENU") == 0)
+    {
+      c->menu_awaiting = FALSE;
+      if (c->menu_mode)
+        {
+          if (client_menu_parse (c, lines, n_lines))
+            client_menu_render (c);
+          else
+            client_menu_exit (c, TRUE);
+        }
+      /* A late reply after the user already left menu mode is
+       * simply dropped. */
+      g_strfreev (lines);
+      return;
+    }
+
   if (g_str_has_prefix (lines[0], "SYNC "))
     {
+      /* A SYNC (tab switch, resize) ends menu mode; the render
+       * below replaces the overlay. */
+      if (c->menu_mode)
+        client_menu_exit (c, FALSE);
       glong cols = 0, rows = 0, cur_col = 0, cur_row = 0;
       if (sscanf (lines[0], "SYNC %ld %ld %ld %ld", &cols, &rows,
                   &cur_col, &cur_row) == 4
@@ -1141,8 +1848,10 @@ client_frame_cb (const guint8 *data, gsize len, gpointer user_data)
                   /* Rows above the visible window are scrolled
                    * off (host grid taller than this terminal);
                    * keep the stored copy current but do not
-                   * render them. */
-                  if (row >= first)
+                   * render them. In menu mode nothing renders:
+                   * the overlay owns the screen, and the stored
+                   * grid is redrawn when menu mode exits. */
+                  if (row >= first && !c->menu_mode)
                     client_render_row_text (
                         out, TERMSHARE_CHROME_ROWS + (row - first),
                         tab + 1, c->grid_cols);
@@ -1154,7 +1863,7 @@ client_frame_cb (const guint8 *data, gsize len, gpointer user_data)
         changed = TRUE;
       c->cursor_col = cur_col;
       c->cursor_row = cur_row;
-      if (changed)
+      if (changed && !c->menu_mode)
         {
           client_move_cursor (out, c);
           client_write (out->str, out->len);
@@ -1174,7 +1883,10 @@ client_frame_cb (const guint8 *data, gsize len, gpointer user_data)
 
   if (g_str_has_prefix (lines[0], "TABBAR "))
     {
-      if (client_parse_tabbar_line (c, lines[0]) && c->attached)
+      /* Stored state always updates; rendering is suppressed in
+       * menu mode so the overlay is not overwritten. */
+      if (client_parse_tabbar_line (c, lines[0]) && c->attached
+          && !c->menu_mode)
         {
           GString *out = g_string_new ("");
           client_render_tabbar (out, c);
@@ -1222,6 +1934,29 @@ client_send_goto (Client *c, gint n_1based)
   gchar *text = g_strdup_printf ("GOTO %d\n", n_1based);
   terminal_share_frame_writer_queue_text (c->writer, text);
   g_free (text);
+}
+
+/* If input[i] starts a CSI/SS3 escape sequence, return its
+ * length; -1 if it is split across reads (the caller holds the
+ * bytes in c->pending until the final byte arrives); 0 if it is
+ * not a sequence (a lone ESC, or any other byte). A split
+ * sequence whose ESC lands exactly on a read boundary reads as a
+ * lone ESC -- accepted, since interactive keypresses arrive in
+ * one read. */
+static gssize
+client_escape_seq_len (const gchar *input, gsize i, gsize total)
+{
+  gsize j;
+  if (input[i] != 0x1b || i + 1 >= total)
+    return 0;
+  if (input[i + 1] != '[' && input[i + 1] != 'O')
+    return 0;
+  j = i + 2;
+  while (j < total && !(input[j] >= 0x40 && input[j] <= 0x7e))
+    j++;
+  if (j >= total)
+    return -1;
+  return (gssize) (j - i + 1);
 }
 
 static void
@@ -1291,13 +2026,85 @@ client_stdin_cb (GIOChannel *source, GIOCondition condition,
           client_quit (c, NULL, 0);
           return FALSE;
         }
+      if (c->menu_mode)
+        {
+          /* Menu mode is modal: keys navigate, nothing is
+           * forwarded, unrecognised keys are ignored. Ctrl+]
+           * above still detaches; Ctrl+\ leaves to normal. */
+          if (b == 0x1c)
+            {
+              client_menu_exit (c, TRUE);
+              i++;
+              continue;
+            }
+          if (b == 0x1b)
+            {
+              gssize seq = client_escape_seq_len (input, i, total);
+              if (seq < 0)
+                {
+                  if (total - i < sizeof (c->pending))
+                    {
+                      memcpy (c->pending, input + i, total - i);
+                      c->pending_len = total - i;
+                    }
+                  break;
+                }
+              if (seq > 0)
+                {
+                  /* Arrow keys by final byte, CSI or SS3,
+                   * modified or not. Anything else is ignored. */
+                  switch (input[i + seq - 1])
+                    {
+                    case 'A':
+                      client_menu_move (c, -1);
+                      break;
+                    case 'B':
+                      client_menu_move (c, 1);
+                      break;
+                    case 'C':
+                      client_menu_right (c);
+                      break;
+                    case 'D':
+                      client_menu_left (c);
+                      break;
+                    default:
+                      break;
+                    }
+                  i += (gsize) seq;
+                  continue;
+                }
+              /* Lone ESC: ascend, or leave menu mode at top. */
+              client_menu_escape (c);
+              i++;
+              continue;
+            }
+          if (b == '\r' || b == '\n')
+            {
+              client_menu_enter_key (c);
+              i++;
+              continue;
+            }
+          {
+            gint idx = client_jump_index_for_char ((gchar) b);
+            if (idx >= 0)
+              client_menu_index_key (c, idx);
+          }
+          i++;
+          continue;
+        }
       if (c->jump_mode)
         {
           if (b == 0x1c)
             {
-              /* Leader again: cancel, forward nothing. */
-              c->jump_mode = FALSE;
-              client_rerender_tabbar (c);
+              /* Leader again: menu mode (when attached). Before
+               * attach completes it just cancels, as before. */
+              if (c->attached)
+                client_menu_enter (c);
+              else
+                {
+                  c->jump_mode = FALSE;
+                  client_rerender_tabbar (c);
+                }
               i++;
               continue;
             }
@@ -1305,38 +2112,22 @@ client_stdin_cb (GIOChannel *source, GIOCondition condition,
             {
               /* Escape sequence (e.g. an arrow key): forward the
                * whole sequence and cancel jump mode. A lone ESC
-               * cancels and forwards nothing. An escape sequence
-               * split across reads is held in c->pending until
-               * its final byte arrives; a lone ESC as the last
-               * byte of this read is treated as a cancel (a
-               * split sequence whose ESC lands exactly on a read
-               * boundary is misread as a cancel -- accepted,
-               * since interactive keypresses arrive in one read). */
-              if (i + 1 < total
-                  && (input[i + 1] == '[' || input[i + 1] == 'O'))
+               * cancels and forwards nothing. */
+              gssize seq = client_escape_seq_len (input, i, total);
+              if (seq < 0)
                 {
-                  gsize j = i + 2;
-                  while (j < total
-                         && !(input[j] >= 0x40 && input[j] <= 0x7e))
-                    j++;
-                  if (j >= total)
+                  if (total - i < sizeof (c->pending))
                     {
-                      if (total - i < sizeof (c->pending))
-                        {
-                          memcpy (c->pending, input + i, total - i);
-                          c->pending_len = total - i;
-                        }
-                      break;
+                      memcpy (c->pending, input + i, total - i);
+                      c->pending_len = total - i;
                     }
-                  c->jump_mode = FALSE;
-                  g_string_append_len (forward, input + i, j - i + 1);
-                  client_rerender_tabbar (c);
-                  i = j + 1;
-                  continue;
+                  break;
                 }
               c->jump_mode = FALSE;
+              if (seq > 0)
+                g_string_append_len (forward, input + i, (gsize) seq);
               client_rerender_tabbar (c);
-              i++;
+              i += seq > 0 ? (gsize) seq : 1;
               continue;
             }
           {
@@ -1389,11 +2180,16 @@ client_sigwinch_cb (gpointer user_data)
   client_send_resize (c);
   /* Re-render at the new client size even if the host grid did not
    * change (e.g. the remote grew: the window stays top-left and the
-   * extra space must be cleared of stale rows). */
+   * extra space must be cleared of stale rows). In menu mode the
+   * overlay is redrawn at the new size; the SYNC that usually
+   * follows a resize exits menu mode. */
   if (c->attached)
     {
       client_write ("\e[2J", 4);
-      client_render_full (c);
+      if (c->menu_mode && c->menu_roots != NULL)
+        client_menu_render (c);
+      else
+        client_render_full (c);
     }
   return TRUE;
 }

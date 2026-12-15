@@ -4133,7 +4133,13 @@ terminal_window_update_terminal_menu (TerminalWindow *window,
   terminal_menu_append_separator (GTK_MENU_SHELL (menu));
   xfce_gtk_toggle_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_READ_ONLY), G_OBJECT (window), !terminal_screen_get_input_enabled (window->priv->active), GTK_MENU_SHELL (menu));
   xfce_gtk_toggle_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_SCROLL_ON_OUTPUT), G_OBJECT (window), terminal_screen_get_scroll_on_output (window->priv->active), GTK_MENU_SHELL (menu));
-  xfce_gtk_toggle_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_SHARE_TERMINAL), G_OBJECT (window), terminal_share_server_is_sharing (terminal_share_server_get ()), GTK_MENU_SHELL (menu));
+  item = xfce_gtk_toggle_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_SHARE_TERMINAL), G_OBJECT (window), terminal_share_server_is_sharing (terminal_share_server_get ()), GTK_MENU_SHELL (menu));
+  /* Tag the share toggle so remote menu access (below) can report
+   * it disabled and refuse to activate it: toggling sharing from
+   * the remote would cut the client's own session. Sharing stays
+   * host-controlled. */
+  g_object_set_data (G_OBJECT (item), "termshare-share-toggle",
+                     GINT_TO_POINTER (1));
   terminal_menu_append_separator (GTK_MENU_SHELL (menu));
   xfce_gtk_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_SAVE_CONTENTS), G_OBJECT (window), GTK_MENU_SHELL (menu));
   terminal_menu_append_separator (GTK_MENU_SHELL (menu));
@@ -4262,6 +4268,284 @@ terminal_window_update_help_menu (TerminalWindow *window,
   xfce_gtk_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_ABOUT), G_OBJECT (window), GTK_MENU_SHELL (menu));
 
   gtk_widget_show_all (GTK_WIDGET (menu));
+}
+
+
+
+/* ------------------------------------------------------------------ */
+/* Remote menu access (termshare MENU / MENU-ACTIVATE)                 */
+/* ------------------------------------------------------------------ */
+
+/* First GtkLabel inside a menu item (the item's own label, before
+ * any accelerator label). */
+static GtkWidget *
+share_menu_find_label (GtkWidget *widget)
+{
+  GList *children, *lp;
+  GtkWidget *found = NULL;
+
+  if (GTK_IS_LABEL (widget))
+    return widget;
+  if (!GTK_IS_CONTAINER (widget))
+    return NULL;
+  children = gtk_container_get_children (GTK_CONTAINER (widget));
+  for (lp = children; lp != NULL && found == NULL; lp = lp->next)
+    found = share_menu_find_label (lp->data);
+  g_list_free (children);
+  return found;
+}
+
+/* Item label with mnemonic markers preserved (`_` before the
+ * mnemonic character, `__` for a literal underscore), sanitized
+ * for the wire (tabs/newlines become spaces). Labels without
+ * mnemonics have their literal underscores escaped as `__`, so the
+ * client can treat every `_x` as a mnemonic. */
+static gchar *
+share_menu_item_label (GtkWidget *item)
+{
+  GtkWidget *label_widget = share_menu_find_label (item);
+  const gchar *text = NULL;
+  gchar *copy;
+
+  if (label_widget != NULL)
+    text = gtk_label_get_label (GTK_LABEL (label_widget));
+  if (text == NULL)
+    text = "";
+  if (label_widget != NULL
+      && gtk_label_get_use_underline (GTK_LABEL (label_widget)))
+    {
+      copy = g_strdup (text);
+    }
+  else
+    {
+      gchar **parts = g_strsplit (text, "_", -1);
+      copy = g_strjoinv ("__", parts);
+      g_strfreev (parts);
+    }
+  g_strdelimit (copy, "\n\r\t", ' ');
+  return copy;
+}
+
+/* Strip mnemonic markers: `__` -> `_`, `_x` -> `x`, trailing lone
+ * `_` dropped. The client sends the stripped label back on
+ * activation and the server compares it against the current item,
+ * so a menu that changed since the snapshot cannot activate the
+ * wrong item. */
+static gchar *
+share_menu_strip_mnemonic (const gchar *label)
+{
+  GString *s = g_string_new ("");
+  const gchar *p;
+
+  for (p = label; *p != '\0'; p++)
+    {
+      if (*p == '_' && p[1] != '\0')
+        {
+          g_string_append_c (s, p[1]);
+          p++;
+        }
+      else if (*p != '_')
+        {
+          g_string_append_c (s, *p);
+        }
+    }
+  return g_string_free (s, FALSE);
+}
+
+#define SHARE_MENU_MAX_DEPTH 8
+
+static void
+share_menu_walk (GString *out,
+                 GtkMenuShell *shell,
+                 const gchar *prefix,
+                 gint depth)
+{
+  GList *children, *lp;
+  gint index = 0;
+
+  children = gtk_container_get_children (GTK_CONTAINER (shell));
+  for (lp = children; lp != NULL; lp = lp->next)
+    {
+      GtkWidget *item = lp->data;
+      GtkWidget *submenu;
+      gchar *path;
+
+      if (!gtk_widget_get_visible (item))
+        continue;
+      path = prefix != NULL
+                 ? g_strdup_printf ("%s.%d", prefix, index)
+                 : g_strdup_printf ("%d", index);
+      index++;
+
+      if (GTK_IS_SEPARATOR_MENU_ITEM (item))
+        {
+          g_string_append_printf (out, "SEP %s\n", path);
+          g_free (path);
+          continue;
+        }
+
+      submenu = gtk_menu_item_get_submenu (GTK_MENU_ITEM (item));
+      {
+        gchar *label = share_menu_item_label (item);
+        /* The share toggle is reported disabled and refused on
+         * activation: toggling sharing from the remote would cut
+         * the client's own session. */
+        gboolean sensitive =
+            gtk_widget_get_sensitive (item)
+            && g_object_get_data (G_OBJECT (item),
+                                  "termshare-share-toggle") == NULL;
+        gint checked =
+            GTK_IS_CHECK_MENU_ITEM (item)
+                ? (gtk_check_menu_item_get_active (
+                       GTK_CHECK_MENU_ITEM (item))
+                       ? 1
+                       : 0)
+                : -1;
+        g_string_append_printf (out, "ITEM %s\t%d\t%d\t%d\t%s\n",
+                                path, sensitive ? 1 : 0, checked,
+                                submenu != NULL ? 1 : 0, label);
+        g_free (label);
+      }
+
+      if (submenu != NULL && depth < SHARE_MENU_MAX_DEPTH)
+        {
+          /* Menus are populated lazily on "show" (the six top
+           * menus via their update callbacks, and the encoding
+           * submenu); emit it so the walk sees current items,
+           * exactly as opening the menu locally would. */
+          g_signal_emit_by_name (submenu, "show");
+          share_menu_walk (out, GTK_MENU_SHELL (submenu), path,
+                           depth + 1);
+        }
+      g_free (path);
+    }
+  g_list_free (children);
+}
+
+/**
+ * terminal_window_share_menu_snapshot:
+ * @window: A #TerminalWindow.
+ *
+ * Build the MENU frame payload for remote menu access: the whole
+ * menu bar as ITEM/SEP lines (see terminal-share-protocol.h),
+ * refreshing every lazily-populated menu first. Paths count
+ * visible items only, separators included.
+ *
+ * Return value: newly allocated payload text, "MENU\n...END\n".
+ **/
+gchar *
+terminal_window_share_menu_snapshot (TerminalWindow *window)
+{
+  GString *out;
+
+  g_return_val_if_fail (TERMINAL_IS_WINDOW (window), NULL);
+
+  out = g_string_new ("MENU\n");
+  share_menu_walk (out, GTK_MENU_SHELL (window->menubar), NULL, 0);
+  g_string_append (out, "END\n");
+  return g_string_free (out, FALSE);
+}
+
+/**
+ * terminal_window_share_menu_activate:
+ * @window: A #TerminalWindow.
+ * @path: Dot-separated item path from a menu snapshot.
+ * @label: The item label from the snapshot, mnemonic markers
+ *   stripped.
+ *
+ * Rebuild the menus, walk to the item at @path (same visible-item
+ * filtering as the snapshot), and activate it only if it is still
+ * there, visible, sensitive, not the share toggle, not a submenu,
+ * and its current label still matches @label. Any mismatch is a
+ * silent no-op: the menu may legitimately have changed since the
+ * snapshot, and the client has already left menu mode.
+ *
+ * Return value: %TRUE if the item was activated.
+ **/
+gboolean
+terminal_window_share_menu_activate (TerminalWindow *window,
+                                     const gchar *path,
+                                     const gchar *label)
+{
+  gchar **parts;
+  GtkMenuShell *shell;
+  GtkWidget *item = NULL;
+  guint i, n_parts;
+  gboolean ok = FALSE;
+
+  g_return_val_if_fail (TERMINAL_IS_WINDOW (window), FALSE);
+  if (path == NULL || label == NULL)
+    return FALSE;
+
+  parts = g_strsplit (path, ".", -1);
+  n_parts = g_strv_length (parts);
+  if (n_parts == 0 || n_parts > SHARE_MENU_MAX_DEPTH + 1)
+    goto done;
+
+  shell = GTK_MENU_SHELL (window->menubar);
+  for (i = 0; i < n_parts; i++)
+    {
+      GList *children, *lp;
+      gchar *end = NULL;
+      gint want, index = 0;
+
+      want = (gint) g_ascii_strtoll (parts[i], &end, 10);
+      if (end == parts[i] || *end != '\0' || want < 0)
+        goto done;
+
+      item = NULL;
+      children = gtk_container_get_children (GTK_CONTAINER (shell));
+      for (lp = children; lp != NULL; lp = lp->next)
+        {
+          if (!gtk_widget_get_visible (lp->data))
+            continue;
+          if (index == want)
+            {
+              item = lp->data;
+              break;
+            }
+          index++;
+        }
+      g_list_free (children);
+      if (item == NULL)
+        goto done;
+
+      if (i + 1 < n_parts)
+        {
+          GtkWidget *submenu =
+              gtk_menu_item_get_submenu (GTK_MENU_ITEM (item));
+          if (submenu == NULL)
+            goto done;
+          g_signal_emit_by_name (submenu, "show");
+          shell = GTK_MENU_SHELL (submenu);
+        }
+    }
+
+  if (GTK_IS_SEPARATOR_MENU_ITEM (item)
+      || !gtk_widget_get_visible (item)
+      || !gtk_widget_get_sensitive (item)
+      || g_object_get_data (G_OBJECT (item),
+                            "termshare-share-toggle") != NULL
+      || gtk_menu_item_get_submenu (GTK_MENU_ITEM (item)) != NULL)
+    goto done;
+
+  {
+    gchar *raw = share_menu_item_label (item);
+    gchar *stripped = share_menu_strip_mnemonic (raw);
+    ok = g_strcmp0 (stripped, label) == 0;
+    g_free (raw);
+    g_free (stripped);
+  }
+  if (ok)
+    {
+      /* Activation may destroy the item or even the window
+       * (Close Window); touch neither afterwards. */
+      gtk_menu_item_activate (GTK_MENU_ITEM (item));
+    }
+
+done:
+  g_strfreev (parts);
+  return ok;
 }
 
 

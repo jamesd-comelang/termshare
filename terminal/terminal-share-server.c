@@ -838,6 +838,55 @@ share_server_client_frame_cb (const guint8 *data,
             gtk_notebook_set_current_page (notebook, n - 1);
         }
     }
+  else if (g_str_has_prefix (text, "MENU-ACTIVATE "))
+    {
+      /* Remote menu access: activate one item of the attached
+       * window's menu bar. Never reply, not even ERROR: the
+       * client leaves menu mode as soon as it sends this, and an
+       * ERROR outside menu mode would make it quit. A stale path
+       * or label is a silent no-op (validated in
+       * terminal_window_share_menu_activate). */
+      gchar *rest = text + strlen ("MENU-ACTIVATE ");
+      gchar *tab = strchr (rest, '\t');
+      if (tab != NULL && server->attached_window != NULL)
+        {
+          gchar *path = g_strndup (rest, tab - rest);
+          gchar *label = g_strdup (tab + 1);
+          gsize label_len = strlen (label);
+          while (label_len > 0
+                 && (label[label_len - 1] == '\n'
+                     || label[label_len - 1] == '\r'))
+            label[--label_len] = '\0';
+          terminal_window_share_menu_activate (
+              server->attached_window, path, label);
+          g_free (path);
+          g_free (label);
+        }
+    }
+  else if (g_strcmp0 (text, "MENU\n") == 0
+           || g_strcmp0 (text, "MENU") == 0)
+    {
+      /* Remote menu access: send the attached window's menu
+       * structure. An old server answers ERROR Unknown command
+       * here; the client treats ERROR while awaiting a menu as
+       * "menu unavailable" and stays attached. */
+      if (server->attached_window != NULL)
+        {
+          gchar *snapshot = terminal_window_share_menu_snapshot (
+              server->attached_window);
+          if (snapshot != NULL)
+            {
+              terminal_share_frame_writer_queue_text (server->writer,
+                                                      snapshot);
+              g_free (snapshot);
+            }
+        }
+      else
+        {
+          terminal_share_frame_writer_queue_text (
+              server->writer, "ERROR No window attached\n");
+        }
+    }
   else if (g_str_has_prefix (text, "DETACH"))
     {
       share_server_detach_session (server, TRUE);
