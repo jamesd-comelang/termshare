@@ -616,27 +616,86 @@ terminal_share_colour_parse_html_row (const gchar *html,
 /* ------------------------------------------------------------------ */
 
 static gchar **
-colour_plain_lines (VteTerminal *terminal, glong rows)
+colour_plain_lines (VteTerminal *terminal, glong cols, glong rows)
 {
   gchar *text;
   gchar **split;
   gchar **lines;
+  GArray *segments; /* gchar *, visual-row segments */
   glong i;
 
   text = vte_terminal_get_text_include_trailing_spaces (terminal,
                                                           NULL, NULL,
                                                           NULL);
   split = (text != NULL) ? g_strsplit (text, "\n", -1) : NULL;
+
+  /* The plain text API joins soft-wrapped lines: a 100-cell line
+   * on a 40-column grid comes back as ONE 100-cell line, not as
+   * the 3 visual rows it occupies (verified in CI on VTE 0.68 and
+   * 0.76).  Taking split[i] as visual row i therefore misaligns
+   * every row below a wrapped line, and the attributes backend's
+   * text check then mismatched on row after row -- under `find`
+   * output with a large scrollback that fed an unbounded alt-
+   * screen scan that segfaulted the host (2026-12-17).  Chunk
+   * each joined line back into visual-row segments of at most
+   * cols cells; a wide character that would straddle the edge
+   * starts the next segment (the visual row's last cell is blank,
+   * and trailing blanks are ignored by every consumer). */
+  segments = g_array_new (FALSE, FALSE, sizeof (gchar *));
+  if (split != NULL)
+    {
+      glong s;
+      for (s = 0; split[s] != NULL; s++)
+        {
+          const gchar *line = split[s];
+          gsize len = strlen (line);
+          const gchar *seg_start;
+          const gchar *p;
+          glong seg_cells = 0;
+          gboolean any = FALSE;
+
+          if (len > 0 && line[len - 1] == '\r')
+            len--;
+          seg_start = line;
+          p = line;
+          while (p < line + (gssize) len)
+            {
+              gunichar ch = g_utf8_get_char (p);
+              gint w = colour_char_width (ch);
+              if (w < 1)
+                w = 1;
+              if (seg_cells > 0 && seg_cells + w > cols)
+                {
+                  gchar *seg = g_strndup (seg_start, p - seg_start);
+                  g_array_append_val (segments, seg);
+                  seg_start = p;
+                  seg_cells = 0;
+                  any = TRUE;
+                }
+              seg_cells += w;
+              p = g_utf8_next_char (p);
+            }
+          {
+            gchar *seg = g_strndup (seg_start,
+                                    (line + len) - seg_start);
+            g_array_append_val (segments, seg);
+            any = TRUE;
+          }
+          (void) any;
+        }
+    }
+
   lines = g_new0 (gchar *, rows);
   for (i = 0; i < rows; i++)
     {
-      const gchar *line = (split != NULL && split[i] != NULL) ? split[i] : "";
-      gsize len = strlen (line);
-      if (len > 0 && line[len - 1] == '\r')
-        lines[i] = g_strndup (line, len - 1);
+      if (i < (glong) segments->len)
+        lines[i] = g_array_index (segments, gchar *, i);
       else
-        lines[i] = g_strdup (line);
+        lines[i] = g_strdup ("");
     }
+  for (i = rows; i < (glong) segments->len; i++)
+    g_free (g_array_index (segments, gchar *, i));
+  g_array_free (segments, TRUE);
   g_strfreev (split);
   g_free (text);
   return lines;
@@ -895,6 +954,179 @@ colour_html_snapshot (VteTerminal *terminal,
 /* Attributes backend (VTE < 0.72)                                     */
 /* ------------------------------------------------------------------ */
 
+/* Alt screen on VTE 0.68: get_text_range does NOT see the alt
+ * screen at first_visible + i (that returned empty text in the CI
+ * test, even though the visible-only text API returned the alt
+ * row).  A row scan found the alt row at absolute row 23 for
+ * visible row 11 in that test (base 12, the row count), so the
+ * alt screen lives at some other absolute base that depends on
+ * VTE internals, not on first_visible.
+ *
+ * The base is therefore discovered ONCE per snapshot, by probing:
+ * first_visible first (normal screen, the overwhelmingly common
+ * case, one fetch), then a cached alt base, then a bounded
+ * candidate window.  Work is O(rows) candidates regardless of
+ * scrollback size, and get_text_range is never called with a row
+ * beyond first_visible + 3*rows.
+ *
+ * This replaces a per-row scan from row 0 to
+ * first_visible + rows*4 + 200 that ran on EVERY mismatching row:
+ * under `find` output (wrapped long paths misaligning the plain
+ * lines, large scrollback) that was a scan storm ending in calls
+ * hundreds of rows past the end of the scrollback, which
+ * segfaulted the host on VTE 0.68 (and the same flood segfaulted
+ * the HTML backend through the plain-line misalignment alone).
+ * Reproduced in CI 2026-12-17 on ubuntu-22.04 and ubuntu-24.04.
+ * If no base validates, rows get default runs: text stays
+ * correct, colours are lost, nothing scans. */
+
+/* Cached alt base for one terminal, validated by probe on every
+ * snapshot that uses it, cleared when the terminal dies. */
+static VteTerminal *colour_alt_cache_term = NULL;
+static glong colour_alt_cache_base = -1;
+
+static void
+colour_alt_cache_clear (gpointer data, GObject *where_the_object_was)
+{
+  (void) data;
+  (void) where_the_object_was;
+  colour_alt_cache_term = NULL;
+  colour_alt_cache_base = -1;
+}
+
+static void
+colour_alt_cache_store (VteTerminal *terminal, glong base)
+{
+  if (colour_alt_cache_term != terminal)
+    {
+      if (colour_alt_cache_term != NULL)
+        g_object_weak_unref (G_OBJECT (colour_alt_cache_term),
+                             colour_alt_cache_clear, NULL);
+      colour_alt_cache_term = terminal;
+      g_object_weak_ref (G_OBJECT (terminal),
+                         colour_alt_cache_clear, NULL);
+    }
+  colour_alt_cache_base = base;
+}
+
+static gboolean
+colour_plain_row_nonempty (const gchar *text)
+{
+  const gchar *q = text;
+  while (q != NULL && *q != '\0')
+    {
+      if (*q != ' ' && *q != '\t')
+        return TRUE;
+      q++;
+    }
+  return FALSE;
+}
+
+/* Does absolute row abs_row hold the plain line?  One fetch. */
+static gboolean
+colour_range_row_matches (VteTerminal *terminal, glong abs_row,
+                          glong cols, const gchar *plain_line)
+{
+  gchar *text = vte_terminal_get_text_range (terminal, abs_row, 0,
+                                             abs_row, cols,
+                                             NULL, NULL, NULL);
+  gboolean ok = colour_range_text_matches (text, plain_line);
+  g_free (text);
+  return ok;
+}
+
+/* Validate a candidate base against the probe row and, when a
+ * second non-empty row exists, against that too, so a coincidental
+ * text match in the scrollback cannot pick a wrong base. */
+static gboolean
+colour_base_validates (VteTerminal *terminal, glong base,
+                       glong cols, glong probe_i, glong second_i,
+                       TerminalShareColourRow *out_rows)
+{
+  if (base < 0)
+    return FALSE;
+  if (!colour_range_row_matches (terminal, base + probe_i, cols,
+                                 out_rows[probe_i].text))
+    return FALSE;
+  if (second_i >= 0
+      && !colour_range_row_matches (terminal, base + second_i, cols,
+                                    out_rows[second_i].text))
+    return FALSE;
+  return TRUE;
+}
+
+static glong
+colour_attributes_base (VteTerminal *terminal,
+                        glong first_visible,
+                        glong cols,
+                        glong rows,
+                        TerminalShareColourRow *out_rows)
+{
+  glong probe_i = -1, second_i = -1;
+  glong i, base;
+
+  for (i = 0; i < rows; i++)
+    {
+      if (!colour_plain_row_nonempty (out_rows[i].text))
+        continue;
+      if (probe_i < 0)
+        probe_i = i;
+      else
+        {
+          second_i = i;
+          break;
+        }
+    }
+  if (probe_i < 0)
+    {
+      /* Nothing to probe with (blank screen): normal base, and
+       * per-row fetches still pick up background-only rows. */
+      return first_visible;
+    }
+
+  /* Normal screen. */
+  if (colour_base_validates (terminal, first_visible, cols,
+                             probe_i, second_i, out_rows))
+    return first_visible;
+
+  /* Cached alt base from an earlier snapshot of this terminal. */
+  if (colour_alt_cache_term == terminal && colour_alt_cache_base >= 0
+      && colour_alt_cache_base != first_visible
+      && colour_base_validates (terminal, colour_alt_cache_base, cols,
+                                probe_i, second_i, out_rows))
+    return colour_alt_cache_base;
+
+  /* Bounded alt-base search: near the start of the ring and near
+   * the visible window.  O(rows) candidates, independent of
+   * scrollback size; the highest row ever fetched is
+   * (first_visible + 2*rows) + (rows - 1). */
+  for (base = 0; base <= 2 * rows; base++)
+    {
+      if (base == first_visible)
+        continue;
+      if (colour_base_validates (terminal, base, cols,
+                                 probe_i, second_i, out_rows))
+        {
+          colour_alt_cache_store (terminal, base);
+          return base;
+        }
+    }
+  for (base = MAX (0, first_visible - rows);
+       base <= first_visible + 2 * rows; base++)
+    {
+      if (base == first_visible || base <= 2 * rows)
+        continue;
+      if (colour_base_validates (terminal, base, cols,
+                                 probe_i, second_i, out_rows))
+        {
+          colour_alt_cache_store (terminal, base);
+          return base;
+        }
+    }
+
+  return -1;
+}
+
 static gboolean
 colour_attributes_snapshot (VteTerminal *terminal,
                             glong first_visible,
@@ -903,9 +1135,8 @@ colour_attributes_snapshot (VteTerminal *terminal,
                             TerminalShareColourRow *out_rows)
 {
   glong i;
-  /* Alt-screen base row, once discovered by scanning (see below).
-   * -1 means unknown yet; the normal-screen base is first_visible. */
-  glong alt_base = -1;
+  glong base = colour_attributes_base (terminal, first_visible,
+                                       cols, rows, out_rows);
 
   for (i = 0; i < rows; i++)
     {
@@ -913,85 +1144,30 @@ colour_attributes_snapshot (VteTerminal *terminal,
       gchar *text;
       TerminalShareColourRun *runs = NULL;
       gsize n_runs = 0;
-      glong abs_row = (alt_base >= 0 ? alt_base + i : first_visible + i);
-      gboolean plain_nonempty = FALSE;
-      {
-        const gchar *q = out_rows[i].text;
-        while (q != NULL && *q != '\0')
-          {
-            if (*q != ' ' && *q != '\t')
-              {
-                plain_nonempty = TRUE;
-                break;
-              }
-            q++;
-          }
-      }
+
+      if (base < 0)
+        {
+          runs = colour_default_runs (cols, &n_runs);
+          out_rows[i].runs = runs;
+          out_rows[i].n_runs = n_runs;
+          continue;
+        }
 
       attrs = g_array_new (FALSE, FALSE, sizeof (VteCharAttributes));
       /* end_col is exclusive: cols (not cols-1) covers the last
        * cell of a full-width row.  With cols-1 the last cell had
        * no attribute entry and fell back to default, so a full-width
        * coloured row rendered its last cell in default colours. */
-      text = vte_terminal_get_text_range (terminal, abs_row, 0,
-                                          abs_row, cols,
+      text = vte_terminal_get_text_range (terminal, base + i, 0,
+                                          base + i, cols,
                                           NULL, NULL, attrs);
-      /* Alt screen on VTE 0.68: get_text_range does NOT see the alt
-       * screen at first_visible + i (that returned empty text in
-       * the CI test, even though the visible-only text API returned
-       * the alt row).  A row scan found the alt row at absolute
-       * row 23 for visible row 11 in that test (offset 12, the row
-       * count), so the alt screen lives at some other absolute
-       * base that depends on VTE internals, not on first_visible.
-       * If the first attempt's text does not match the plain line
-       * and the plain line is non-empty, scan absolute rows for
-       * the row whose text matches, and cache its base for the
-       * remaining rows of this snapshot.  The scan is bounded and
-       * only runs on mismatch, so normal-screen snapshots (where
-       * the first attempt always matches) pay nothing for it.
-       * Without this, an alt-screen row would silently render in
-       * default colours on Jammy, while the HTML backend
-       * (visible-only full HTML) renders it correctly on Noble. */
-      if (plain_nonempty
-          && (text == NULL || attrs->len == 0
-              || !colour_range_text_matches (text, out_rows[i].text)))
-        {
-          glong cand, scan_limit;
-          gboolean found = FALSE;
-          g_free (text);
-          g_array_free (attrs, TRUE);
-          attrs = NULL;
-          text = NULL;
-          scan_limit = first_visible + rows * 4 + 200;
-          for (cand = 0; cand <= scan_limit && !found; cand++)
-            {
-              GArray *sa = g_array_new (FALSE, FALSE,
-                                        sizeof (VteCharAttributes));
-              gchar *st = vte_terminal_get_text_range (terminal, cand, 0,
-                                                       cand, cols,
-                                                       NULL, NULL, sa);
-              if (st != NULL && sa->len > 0
-                  && colour_range_text_matches (st, out_rows[i].text))
-                {
-                  attrs = sa;
-                  text = st;
-                  alt_base = cand - i;
-                  found = TRUE;
-                }
-              else
-                {
-                  g_free (st);
-                  g_array_free (sa, TRUE);
-                }
-            }
-          if (!found)
-            {
-              attrs = g_array_new (FALSE, FALSE,
-                                   sizeof (VteCharAttributes));
-              text = NULL;
-            }
-        }
-      if (text == NULL || attrs->len == 0)
+      /* Text mismatch means this absolute row is not the visible
+       * row (base discovery failed or the screen changed under
+       * us): default runs for this row, never a rescan.  Empty
+       * attrs with matching text is a plain default-colour row,
+       * also default runs. */
+      if (text == NULL || attrs->len == 0
+          || !colour_range_text_matches (text, out_rows[i].text))
         {
           g_free (text);
           g_array_free (attrs, TRUE);
@@ -1115,7 +1291,7 @@ terminal_share_colour_snapshot (VteTerminal *terminal,
 
   colour_probe ();
 
-  plain_lines = colour_plain_lines (terminal, rows);
+  plain_lines = colour_plain_lines (terminal, cols, rows);
   out_rows = g_new0 (TerminalShareColourRow, rows);
   for (i = 0; i < rows; i++)
     out_rows[i].text = plain_lines[i];

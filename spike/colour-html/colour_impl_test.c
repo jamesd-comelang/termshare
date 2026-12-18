@@ -687,6 +687,50 @@ main (int argc, char **argv)
     fv2 = term_first_visible (t2);
     printf ("flood first_visible=%ld\n", fv2);
     fflush (stdout);
+    /* Direct-API diagnostics: if the flood snapshot still crashes,
+     * these markers say whether a raw VTE call is the crasher. */
+    {
+      gchar *pt = vte_terminal_get_text_include_trailing_spaces (
+          t2, NULL, NULL, NULL);
+      printf ("flood diag: plain text len=%zu\n", pt ? strlen (pt) : 0);
+      fflush (stdout);
+      g_free (pt);
+    }
+    {
+      typedef char *(*FmtFn) (VteTerminal *, int);
+      typedef char *(*RangeFmtFn) (VteTerminal *, int, glong, glong,
+                                   glong, glong, gsize *);
+      FmtFn fmt = (FmtFn) dlsym (RTLD_DEFAULT,
+                                 "vte_terminal_get_text_format");
+      RangeFmtFn rfmt = (RangeFmtFn) dlsym (
+          RTLD_DEFAULT, "vte_terminal_get_text_range_format");
+      if (fmt != NULL)
+        {
+          char *raw = fmt (t2, 2);
+          printf ("flood diag: full HTML len=%zu\n",
+                  raw ? strlen (raw) : 0);
+          fflush (stdout);
+          g_free (raw);
+        }
+      if (rfmt != NULL)
+        {
+          char *raw = rfmt (t2, 2, fv2, 0, fv2, 40, NULL);
+          printf ("flood diag: range HTML row %ld len=%zu\n", fv2,
+                  raw ? strlen (raw) : 0);
+          fflush (stdout);
+          g_free (raw);
+        }
+    }
+    {
+      GArray *da = g_array_new (FALSE, FALSE, sizeof (VteCharAttributes));
+      gchar *dt = vte_terminal_get_text_range (t2, fv2, 0, fv2, 40,
+                                               NULL, NULL, da);
+      printf ("flood diag: range text row %ld=[%s] attrs_len=%u\n",
+              fv2, dt ? dt : "(NULL)", (unsigned) da->len);
+      fflush (stdout);
+      g_free (dt);
+      g_array_free (da, TRUE);
+    }
     {
       gint64 start = g_get_monotonic_time ();
       int s;
