@@ -135,6 +135,28 @@ run_has_flag (const TerminalShareColourRow *row, const char *flag)
   return 0;
 }
 
+static glong
+row_cells (const char *text)
+{
+  glong cells = 0;
+  const gchar *p = text;
+  if (p == NULL)
+    return 0;
+  while (*p)
+    {
+      cells += g_unichar_iswide (g_utf8_get_char (p)) ? 2 : 1;
+      p = g_utf8_next_char (p);
+    }
+  return cells;
+}
+
+static glong
+term_first_visible (VteTerminal *term)
+{
+  GtkAdjustment *adj = gtk_scrollable_get_vadjustment (GTK_SCROLLABLE (term));
+  return adj ? (glong) gtk_adjustment_get_value (adj) : 0;
+}
+
 static void
 print_row (const char *label, const TerminalShareColourRow *row)
 {
@@ -566,6 +588,138 @@ main (int argc, char **argv)
            && strstr (sgr, "38;2;70;80;90;48;2;40;50;60") != NULL,
            "apply_defaults SGR carries host fg+bg");
     g_free (sgr);
+  }
+
+  /* Flood/wrap repro (host crash under `find` output, 2026-12-17):
+   * a fresh terminal, a line longer than cols (soft-wrapped)
+   * among normal lines, then thousands of plain long-path lines
+   * building a large scrollback, then repeated snapshots timed.
+   * Snapshot rows must correspond to VISUAL rows (each <= cols
+   * cells, wrapped segments in order), and snapshot cost must
+   * not grow with scrollback size. */
+  {
+    GtkWidget *win2 = gtk_window_new (GTK_WINDOW_TOPLEVEL);
+    GtkWidget *tw2 = vte_terminal_new ();
+    VteTerminal *t2 = VTE_TERMINAL (tw2);
+    TerminalShareColourRow *snap2 = NULL;
+    glong fv2;
+    int i;
+
+    vte_terminal_set_size (t2, 40, 12);
+    vte_terminal_set_scrollback_lines (t2, 20000);
+    gtk_container_add (GTK_CONTAINER (win2), tw2);
+    gtk_widget_show_all (win2);
+    pump ();
+
+    /* (a) Wrapped line: BEFORE / 100-char red line / AFTER. */
+    vte_terminal_feed (t2, "BEFORE\r\n", -1);
+    vte_terminal_feed (t2, "\x1b[31m", -1);
+    for (i = 0; i < 10; i++)
+      vte_terminal_feed (t2, "WRAP012345", -1); /* 100 cells */
+    vte_terminal_feed (t2, "\x1b[0m\r\nAFTER", -1);
+    pump ();
+    fv2 = term_first_visible (t2);
+    printf ("wrap first_visible=%ld\n", fv2);
+    if (terminal_share_colour_snapshot (t2, fv2, 40, 12, &snap2))
+      {
+        for (i = 0; i < 6; i++)
+          {
+            char label[32];
+            snprintf (label, sizeof (label), "wrap row %d", i);
+            print_row (label, &snap2[i]);
+          }
+        check (snap2[0].text != NULL
+               && strncmp (snap2[0].text, "BEFORE", 6) == 0,
+               "wrap: row 0 is BEFORE");
+        check (row_cells (snap2[1].text) == 40
+               && strncmp (snap2[1].text, "WRAP012345", 10) == 0,
+               "wrap: row 1 is first 40-cell segment");
+        check (row_cells (snap2[2].text) == 40
+               && strncmp (snap2[2].text, "WRAP012345", 10) == 0,
+               "wrap: row 2 is second 40-cell segment");
+        check (row_cells (snap2[3].text) == 20
+               && strncmp (snap2[3].text, "WRAP012345", 10) == 0,
+               "wrap: row 3 is final 20-cell segment");
+        check (snap2[4].text != NULL
+               && strncmp (snap2[4].text, "AFTER", 5) == 0,
+               "wrap: row 4 is AFTER (alignment kept)");
+        check (run_fg_dominant (&snap2[1], 'r')
+               && run_fg_dominant (&snap2[2], 'r')
+               && run_fg_dominant (&snap2[3], 'r'),
+               "wrap: all wrapped segments red-dominant");
+        terminal_share_colour_snapshot_free (snap2, 12);
+        snap2 = NULL;
+      }
+    else
+      check (0, "wrap snapshot returned TRUE");
+
+    /* Diagnostic: attrs length for a plain (default-colour) row.
+     * If this is 0, any code treating empty attrs as "wrong row"
+     * will rescan on every plain row. */
+    {
+      GArray *da = g_array_new (FALSE, FALSE, sizeof (VteCharAttributes));
+      gchar *dt = vte_terminal_get_text_range (t2, fv2, 0, fv2, 40,
+                                               NULL, NULL, da);
+      printf ("--- PLAIN RANGE DIAG row %ld text=[%s] attrs_len=%u ---\n",
+              fv2, dt ? dt : "(NULL)", (unsigned) da->len);
+      fflush (stdout);
+      g_free (dt);
+      g_array_free (da, TRUE);
+    }
+
+    /* (b) Flood: 3000 plain long paths (90 cells each, wraps to
+     * 3 visual rows), building ~9000 rows of scrollback. */
+    for (i = 0; i < 3000; i++)
+      {
+        char buf[128];
+        snprintf (buf, sizeof (buf),
+                  "\r\n/home/user/projects/find%04d/deep/nested/directory/"
+                  "path/component/file-name-%04d.txt", i, i);
+        vte_terminal_feed (t2, buf, -1);
+        if (i % 500 == 499)
+          pump ();
+      }
+    pump ();
+    fv2 = term_first_visible (t2);
+    printf ("flood first_visible=%ld\n", fv2);
+    {
+      gint64 start = g_get_monotonic_time ();
+      int s;
+      for (s = 0; s < 5; s++)
+        {
+          if (!terminal_share_colour_snapshot (t2, fv2, 40, 12, &snap2))
+            {
+              check (0, "flood snapshot returned TRUE");
+              break;
+            }
+          if (s == 0)
+            {
+              for (i = 0; i < 12; i++)
+                {
+                  char label[32];
+                  snprintf (label, sizeof (label), "flood row %d", i);
+                  print_row (label, &snap2[i]);
+                }
+              check (find_row_text (snap2, 12, "find2999") != NULL,
+                     "flood: newest line visible in snapshot");
+              for (i = 0; i < 12; i++)
+                if (row_cells (snap2[i].text) > 40)
+                  break;
+              check (i == 12, "flood: every snapshot row <= 40 cells");
+            }
+          terminal_share_colour_snapshot_free (snap2, 12);
+          snap2 = NULL;
+        }
+      {
+        gint64 elapsed_ms = (g_get_monotonic_time () - start) / 1000;
+        printf ("flood: 5 snapshots took %ld ms (first_visible=%ld)\n",
+                (long) elapsed_ms, fv2);
+        check (elapsed_ms < 2000,
+               "flood: 5 snapshots < 2000 ms (cost independent of scrollback)");
+      }
+    }
+    gtk_widget_destroy (win2);
+    pump ();
   }
 
   printf ("COLOUR IMPL TEST RESULT: %s (%d failures, %d notes)\n",
