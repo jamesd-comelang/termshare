@@ -56,7 +56,11 @@ The toolbar is omitted in this prototype (its icons have no
 character-cell form). Ctrl+] detaches; Ctrl+\ enters tab-jump
 mode (indices `[1]`, `[2]`, … `[9]`, `[a]`, … on the tab bar, up
 to 35 tabs; press the index to jump, Esc to cancel, any other key
-cancels and is forwarded). Everything else is forwarded verbatim
+cancels and is forwarded). In tab-jump mode the arrow keys (and
+Home/End) instead move a highlighted selection among the tabs,
+starting at the active tab and wrapping at both ends; Enter jumps
+to the selected tab. The selected tab is kept visible when the
+tab bar overflows. Everything else is forwarded verbatim
 to the host tab, so arrows and Ctrl-C work as locally. Detaching
 restores the caller's terminal via the alternate screen.
 
