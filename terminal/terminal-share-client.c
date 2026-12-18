@@ -33,7 +33,10 @@
  * ([1], [2], ..., [9], [a], ... up to 35 tabs) and the next
  * index key jumps to that tab (GOTO); Esc cancels, and any other
  * key cancels and is forwarded to the host, so an accidental
- * leader press eats no keystroke. Ctrl+\ again while in jump
+ * leader press eats no keystroke. Arrow keys (and Home/End) in
+ * jump mode instead move a selection among the tabs, starting
+ * at the active tab, and Enter jumps to the selected tab.
+ * Ctrl+\ again while in jump
  * mode enters menu mode: the host menu bar is fetched and
  * navigated modally by keyboard (arrows, Enter, index keys, Esc
  * to ascend/leave, Ctrl+\ to leave), and Enter activates the
@@ -108,9 +111,13 @@ typedef struct
    * said the × is not necessary. */
   gboolean tabs_close_buttons;
   /* Tab-jump mode (leader Ctrl+\, 0x1c). While set, input is not
-   * forwarded; the next key is an index, Esc, the leader again,
-   * Ctrl+] (detach), or a key to cancel-and-forward. */
+   * forwarded; the next key is an index, an arrow/Home/End key
+   * moving jump_selected (Enter jumps to it), Esc, the leader
+   * again, Ctrl+] (detach), or a key to cancel-and-forward.
+   * jump_selected is reset to the active tab each time jump
+   * mode opens and clamped when a TABBAR frame arrives. */
   gboolean jump_mode;
+  gint jump_selected;
   /* Menu mode (Ctrl+\ again while in jump mode): modal keyboard
    * navigation of the host menu bar. menu_awaiting is set when a
    * MENU request is sent and cleared when its reply (MENU or
@@ -439,6 +446,11 @@ client_render_tabbar (GString *out, Client *c)
    * light-on-dark, like the host's dimmer tab strip. */
   const gchar *strip_style = "\e[38;5;250;48;5;240m";
   const gchar *active_style = "\e[1;38;5;240;48;5;250m";
+  /* Jump-mode arrow selection: bold dark-on-amber, distinct from
+   * both the active tab and the strip, so the selection is
+   * visible even when it sits on the active tab. */
+  const gchar *selected_style = "\e[1;38;5;16;48;5;214m";
+  gint selected = c->jump_mode ? c->jump_selected : -1;
   glong width = c->grid_cols;
   gchar **shown = NULL;
   gchar **full = NULL; /* full (untruncated) title, index prefix included */
@@ -453,6 +465,9 @@ client_render_tabbar (GString *out, Client *c)
       g_string_append (out, "\e[0m");
       return;
     }
+
+  if (selected < 0 || selected >= c->n_tabs)
+    selected = -1;
 
   shown = g_new0 (gchar *, c->n_tabs);
   full = g_new0 (gchar *, c->n_tabs);
@@ -480,7 +495,9 @@ client_render_tabbar (GString *out, Client *c)
             g_string_append (out, strip_style);
           if (i > 0)
             g_string_append (out, "│");
-          g_string_append (out, i == c->active_tab ? active_style : strip_style);
+          g_string_append (out, (i == selected ? selected_style
+                             : i == c->active_tab ? active_style
+                                                  : strip_style));
           g_string_append_printf (out, " %s ", shown[i]);
         }
       g_string_append (out, "\e[0m");
@@ -492,7 +509,10 @@ client_render_tabbar (GString *out, Client *c)
    * the active tab fully visible. Only if every inactive tab is
    * at its minimum and the bar still does not fit do we ellipsize
    * the active tab, and only after that drop inactive tabs
-   * farthest from the active one. The bar never wraps. */
+   * farthest from the active one. The bar never wraps. In jump
+   * mode the arrow-selected tab gets the same protection as the
+   * active tab (never shrunk first, never dropped), so arrowing
+   * to a far tab is never blind. */
   for (;;)
     {
       total = 0;
@@ -516,7 +536,7 @@ client_render_tabbar (GString *out, Client *c)
         for (i = 0; i < c->n_tabs; i++)
           {
             glong w;
-            if (!visible[i] || i == c->active_tab)
+            if (!visible[i] || i == c->active_tab || i == selected)
               continue;
             w = client_tab_cell_width (shown_width[i],
                                        FALSE);
@@ -568,10 +588,17 @@ client_render_tabbar (GString *out, Client *c)
           for (i = 0; i < c->n_tabs; i++)
             {
               gint dist;
-              if (!visible[i] || i == c->active_tab)
+              if (!visible[i] || i == c->active_tab || i == selected)
                 continue;
               dist = i > c->active_tab ? i - c->active_tab
                                        : c->active_tab - i;
+              if (selected >= 0)
+                {
+                  gint sdist = i > selected ? i - selected
+                                            : selected - i;
+                  if (sdist < dist)
+                    dist = sdist;
+                }
               /* On a tie, drop the rightmost tab first, so the
                * strip keeps its leftmost tabs and overflows to
                * the right, like a notebook strip. */
@@ -597,19 +624,58 @@ client_render_tabbar (GString *out, Client *c)
           if (n_visible > 1)
             total += n_visible - 1;
         }
+      /* Only protected tabs left and still too wide (active and
+       * jump-selected, both with long titles, in a narrow
+       * terminal): shrink the wider protected tab a cell at a
+       * time until the pair fits. */
+      while (total > width)
+        {
+          gint widest = -1;
+          for (i = 0; i < c->n_tabs; i++)
+            {
+              if (!visible[i]
+                  || (i != c->active_tab && i != selected)
+                  || shown_width[i] <= 1)
+                continue;
+              if (widest < 0 || shown_width[i] > shown_width[widest])
+                widest = i;
+            }
+          if (widest < 0)
+            break;
+          {
+            gchar *next = client_ellipsize_title (
+                shown[widest], shown_width[widest] - 1);
+            total -= shown_width[widest]
+                - client_visible_width (next);
+            g_free (shown[widest]);
+            shown[widest] = next;
+            shown_width[widest] = client_visible_width (next);
+          }
+        }
     }
 
   /* If dropping a tab freed space, give it back to the remaining
-   * inactive tabs (left to right, up to their full titles), so a
-   * dropped tab does not leave the survivors stuck at "…". */
+   * tabs (up to their full titles), so a dropped tab does not
+   * leave the survivors stuck at "…". Protected tabs first
+   * (jump-selected, then active: either may have been
+   * emergency-ellipsized above), then inactive tabs left to
+   * right. */
   if (total < width)
     {
       glong slack = width - total;
-      for (i = 0; i < c->n_tabs && slack > 0; i++)
+      gint pass;
+      for (pass = 0; pass < 3 && slack > 0; pass++)
+        for (i = 0; i < c->n_tabs && slack > 0; i++)
         {
           glong orig_width, new_max;
           gchar *next;
-          if (!visible[i] || i == c->active_tab)
+          if (!visible[i])
+            continue;
+          if (pass == 0 && i != selected)
+            continue;
+          if (pass == 1 && i != c->active_tab)
+            continue;
+          if (pass == 2 && (i == selected || i == c->active_tab))
             continue;
           orig_width = client_visible_width (full[i]);
           if (shown_width[i] >= orig_width)
@@ -676,7 +742,9 @@ client_render_tabbar (GString *out, Client *c)
             g_string_append (out, "│");
             rendered += 1;
           }
-        g_string_append (out, i == c->active_tab ? active_style : strip_style);
+        g_string_append (out, (i == selected ? selected_style
+                             : i == c->active_tab ? active_style
+                                                  : strip_style));
         for (j = 0; j < left_pad[i]; j++) g_string_append_c (out, ' ');
         g_string_append (out, shown[i]);
         for (j = 0; j < right_pad[i]; j++) g_string_append_c (out, ' ');
@@ -806,6 +874,12 @@ client_set_tabs (Client *c, gint active, gchar **titles, gint n,
   c->n_tabs = n;
   c->active_tab = active;
   c->tabs_close_buttons = close_buttons;
+  /* A TABBAR arriving during jump mode (tab opened/closed on the
+   * host) must not leave the arrow selection out of range. */
+  if (c->jump_selected < 0)
+    c->jump_selected = 0;
+  if (n > 0 && c->jump_selected >= n)
+    c->jump_selected = n - 1;
 }
 
 
@@ -1971,6 +2045,72 @@ client_forward_bytes (Client *c, const gchar *data, gsize len)
   g_string_free (frame, TRUE);
 }
 
+/* Is this escape sequence a jump-mode navigation key (arrow,
+ * Home, End)? On TRUE, *delta is -1/+1 for arrows, or *home /
+ * *end is set. CSI and SS3 forms, modified or not (Ctrl+Right
+ * counts as Right, as in menu mode). Anything else returns
+ * FALSE and keeps its old jump-mode meaning: cancel and forward
+ * the whole sequence. */
+static gboolean
+client_jump_nav_key (const gchar *input, gsize i, gsize seq,
+                     gint *delta, gboolean *home, gboolean *end)
+{
+  gchar final;
+  *delta = 0;
+  *home = FALSE;
+  *end = FALSE;
+  if (seq < 3)
+    return FALSE;
+  final = input[i + seq - 1];
+  if (input[i + 1] == 'O')
+    {
+      if (seq != 3)
+        return FALSE;
+    }
+  else if (final == '~')
+    {
+      /* CSI <n>~ : 1/7 Home, 4/8 End (first parameter, so
+       * modified forms like 1;5~ count too). */
+      gint n = atoi (input + i + 2);
+      if (n == 1 || n == 7)
+        *home = TRUE;
+      else if (n == 4 || n == 8)
+        *end = TRUE;
+      else
+        return FALSE;
+      return TRUE;
+    }
+  else
+    {
+      /* CSI arrows/Home/End: parameters are digits/semicolons
+       * only (a private marker like '?' or '>' is some other
+       * sequence, e.g. a device reply, not a key). */
+      gsize j;
+      for (j = i + 2; j < i + seq - 1; j++)
+        if (!g_ascii_isdigit (input[j]) && input[j] != ';')
+          return FALSE;
+    }
+  switch (final)
+    {
+    case 'A': /* Up */
+    case 'D': /* Left */
+      *delta = -1;
+      return TRUE;
+    case 'B': /* Down */
+    case 'C': /* Right */
+      *delta = 1;
+      return TRUE;
+    case 'H':
+      *home = TRUE;
+      return TRUE;
+    case 'F':
+      *end = TRUE;
+      return TRUE;
+    default:
+      return FALSE;
+    }
+}
+
 static gboolean
 client_stdin_cb (GIOChannel *source, GIOCondition condition,
                  gpointer user_data)
@@ -2110,10 +2250,14 @@ client_stdin_cb (GIOChannel *source, GIOCondition condition,
             }
           if (b == 0x1b)
             {
-              /* Escape sequence (e.g. an arrow key): forward the
-               * whole sequence and cancel jump mode. A lone ESC
-               * cancels and forwards nothing. */
+              /* Arrow/Home/End: move the selection among tabs,
+               * wrapping, and stay in jump mode (consumed, never
+               * forwarded). Any other escape sequence: forward
+               * the whole sequence and cancel jump mode. A lone
+               * ESC cancels and forwards nothing. */
               gssize seq = client_escape_seq_len (input, i, total);
+              gint delta;
+              gboolean home, end;
               if (seq < 0)
                 {
                   if (total - i < sizeof (c->pending))
@@ -2123,11 +2267,45 @@ client_stdin_cb (GIOChannel *source, GIOCondition condition,
                     }
                   break;
                 }
+              if (seq > 0
+                  && client_jump_nav_key (input, i, (gsize) seq,
+                                          &delta, &home, &end))
+                {
+                  if (c->n_tabs > 0)
+                    {
+                      if (home)
+                        c->jump_selected = 0;
+                      else if (end)
+                        c->jump_selected = c->n_tabs - 1;
+                      else
+                        c->jump_selected =
+                            (c->jump_selected + delta + c->n_tabs)
+                            % c->n_tabs;
+                      client_rerender_tabbar (c);
+                    }
+                  i += (gsize) seq;
+                  continue;
+                }
               c->jump_mode = FALSE;
               if (seq > 0)
                 g_string_append_len (forward, input + i, (gsize) seq);
               client_rerender_tabbar (c);
               i += seq > 0 ? (gsize) seq : 1;
+              continue;
+            }
+          if (b == '\r' || b == '\n')
+            {
+              /* Enter: jump to the arrow-selected tab. Sending
+               * GOTO for the already-active tab is harmless: the
+               * server switches to the same page and resyncs. */
+              if (c->n_tabs > 0 && c->jump_selected >= 0
+                  && c->jump_selected < c->n_tabs)
+                {
+                  client_send_goto (c, c->jump_selected + 1);
+                  c->jump_mode = FALSE;
+                  client_rerender_tabbar (c);
+                }
+              i++;
               continue;
             }
           {
@@ -2159,6 +2337,12 @@ client_stdin_cb (GIOChannel *source, GIOCondition condition,
       if (b == 0x1c)
         {
           c->jump_mode = TRUE;
+          /* Arrow selection starts at the active tab. */
+          c->jump_selected = c->active_tab;
+          if (c->jump_selected < 0)
+            c->jump_selected = 0;
+          if (c->n_tabs > 0 && c->jump_selected >= c->n_tabs)
+            c->jump_selected = c->n_tabs - 1;
           client_rerender_tabbar (c);
           i++;
           continue;
