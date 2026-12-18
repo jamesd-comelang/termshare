@@ -101,6 +101,39 @@ run_fg_dominant (const TerminalShareColourRow *row, char channel)
   return 0;
 }
 
+/* Two channels high, third low: yellow (r+g), cyan (g+b),
+ * magenta (r+b). */
+static int
+run_fg_mix (const TerminalShareColourRow *row, char a, char b)
+{
+  gsize i;
+  for (i = 0; i < row->n_runs; i++)
+    {
+      guint8 v[3];
+      int hi_a, hi_b, lo;
+      if (!row->runs[i].fg_set)
+        continue;
+      v[0] = row->runs[i].fg_r;
+      v[1] = row->runs[i].fg_g;
+      v[2] = row->runs[i].fg_b;
+      hi_a = v[a == 'r' ? 0 : a == 'g' ? 1 : 2] > 150;
+      hi_b = v[b == 'r' ? 0 : b == 'g' ? 1 : 2] > 150;
+      lo = 1;
+      {
+        int k;
+        for (k = 0; k < 3; k++)
+          {
+            char c = "rgb"[k];
+            if (c != a && c != b && v[k] >= 120)
+              lo = 0;
+          }
+      }
+      if (hi_a && hi_b && lo)
+        return 1;
+    }
+  return 0;
+}
+
 static int
 run_has_bg_dominant (const TerminalShareColourRow *row, char channel)
 {
@@ -770,6 +803,106 @@ main (int argc, char **argv)
       }
     }
     gtk_widget_destroy (win2);
+    pump ();
+  }
+
+  /* Realistic content (colour-missing regression, 2026-12-17:
+   * flood fix landed, host background correct on remote but all
+   * foreground colour gone on 22.04, while ASCII CI content
+   * passed).  Prompt segments, ls-style tab columns, CJK wide
+   * chars, box-drawing, combining marks, coloured trailing
+   * spaces, and a wrapped line full of combining marks.
+   * Snapshot must retain non-default foreground colours. */
+  {
+    GtkWidget *win3 = gtk_window_new (GTK_WINDOW_TOPLEVEL);
+    GtkWidget *tw3 = vte_terminal_new ();
+    VteTerminal *t3 = VTE_TERMINAL (tw3);
+    TerminalShareColourRow *snap3 = NULL;
+    const TerminalShareColourRow *r;
+    glong fv3;
+    int i;
+
+    vte_terminal_set_size (t3, 40, 12);
+    vte_terminal_set_scrollback_lines (t3, 1000);
+    gtk_container_add (GTK_CONTAINER (win3), tw3);
+    gtk_widget_show_all (win3);
+    pump ();
+
+    vte_terminal_feed (t3, "\x1b[1;32muser@host\x1b[0m:"
+                           "\x1b[1;34m~/proj\x1b[0m$ ls --color\r\n", -1);
+    vte_terminal_feed (t3, "\x1b[34mdir\x1b[0m\t\x1b[32mrun.sh\x1b[0m\t"
+                           "\x1b[31mfile.zip\x1b[0m\t\x1b[36mlink\x1b[0m\r\n",
+                       -1);
+    /* CJK: zhong wen x3, yellow */
+    vte_terminal_feed (t3, "\x1b[33m"
+                           "\xe4\xb8\xad\xe6\x96\x87"
+                           "\xe4\xb8\xad\xe6\x96\x87"
+                           "\xe4\xb8\xad\xe6\x96\x87"
+                           "\x1b[0m tail\r\n", -1);
+    /* Box drawing U+2500, cyan */
+    vte_terminal_feed (t3, "\x1b[36m"
+                           "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
+                           " box "
+                           "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
+                           "\x1b[0m\r\n", -1);
+    /* Combining acute U+0301 on e, magenta */
+    vte_terminal_feed (t3, "\x1b[35me\xcc\x81" "clair\x1b[0m plain\r\n", -1);
+    vte_terminal_feed (t3, "\x1b[41mBGRED   \x1b[0m end\r\n", -1);
+    vte_terminal_feed (t3, "\t\x1b[32mTABBED\x1b[0m\r\n", -1);
+    /* Wrapped: 30 combining sequences (30 cells) + 20 W = 50
+     * cells on a 40-col grid, red; AFTER2 must align below. */
+    vte_terminal_feed (t3, "\x1b[31m", -1);
+    for (i = 0; i < 30; i++)
+      vte_terminal_feed (t3, "e\xcc\x81", -1);
+    vte_terminal_feed (t3, "WWWWWWWWWWWWWWWWWWWW", -1);
+    vte_terminal_feed (t3, "\x1b[0m\r\nAFTER2", -1);
+    pump ();
+    fv3 = term_first_visible (t3);
+    printf ("realistic first_visible=%ld\n", fv3);
+    if (terminal_share_colour_snapshot (t3, fv3, 40, 12, &snap3))
+      {
+        for (i = 0; i < 12; i++)
+          {
+            char label[32];
+            snprintf (label, sizeof (label), "real row %d", i);
+            print_row (label, &snap3[i]);
+          }
+        r = find_row_text (snap3, 12, "user@host");
+        check (r != NULL && run_fg_dominant (r, 'g'),
+               "real: prompt user@host green fg kept");
+        r = find_row_text (snap3, 12, "run.sh");
+        check (r != NULL && run_fg_dominant (r, 'g'),
+               "real: ls tab-column run.sh green fg kept");
+        r = find_row_text (snap3, 12, "file.zip");
+        check (r != NULL && run_fg_dominant (r, 'r'),
+               "real: ls tab-column file.zip red fg kept");
+        r = find_row_text (snap3, 12, "\xe4\xb8\xad\xe6\x96\x87");
+        check (r != NULL && run_fg_mix (r, 'r', 'g'),
+               "real: CJK row yellow fg kept");
+        r = find_row_text (snap3, 12, "box");
+        check (r != NULL && run_fg_mix (r, 'g', 'b'),
+               "real: box-drawing row cyan fg kept");
+        r = find_row_text (snap3, 12, "clair");
+        check (r != NULL && run_fg_mix (r, 'r', 'b'),
+               "real: combining-mark row magenta fg kept");
+        r = find_row_text (snap3, 12, "BGRED");
+        check (r != NULL && run_has_bg_dominant (r, 'r'),
+               "real: coloured trailing spaces bg kept");
+        r = find_row_text (snap3, 12, "TABBED");
+        check (r != NULL && run_fg_dominant (r, 'g'),
+               "real: leading-tab row green fg kept");
+        r = find_row_text (snap3, 12, "AFTER2");
+        check (r != NULL && strncmp (r->text, "AFTER2", 6) == 0,
+               "real: AFTER2 aligned after wrapped combining line");
+        check (snap3[7].text != NULL
+               && run_fg_dominant (&snap3[7], 'r'),
+               "real: wrapped combining segment red fg kept");
+        terminal_share_colour_snapshot_free (snap3, 12);
+        snap3 = NULL;
+      }
+    else
+      check (0, "realistic snapshot returned TRUE");
+    gtk_widget_destroy (win3);
     pump ();
   }
 

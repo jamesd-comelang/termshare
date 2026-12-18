@@ -146,6 +146,16 @@ colour_char_width (gunichar ch)
 {
   if (ch == 0)
     return 0;
+  /* Zero-width codepoints occupy no cell of their own in VTE:
+   * combining marks, joiners, variation selectors.  Counting
+   * them as 1 misaligns the wrapped-line chunking in
+   * colour_plain_lines() and shifts every following segment,
+   * which then fails the attributes backend's text check. */
+  if (g_unichar_combining_class (ch) != 0
+      || ch == 0x200C /* ZWNJ */ || ch == 0x200D /* ZWJ */
+      || (ch >= 0xFE00 && ch <= 0xFE0F) /* variation selectors */
+      || (ch >= 0xE0100 && ch <= 0xE01EF))
+    return 0;
   return g_unichar_iswide (ch) ? 2 : 1;
 }
 
@@ -662,8 +672,6 @@ colour_plain_lines (VteTerminal *terminal, glong cols, glong rows)
             {
               gunichar ch = g_utf8_get_char (p);
               gint w = colour_char_width (ch);
-              if (w < 1)
-                w = 1;
               if (seg_cells > 0 && seg_cells + w > cols)
                 {
                   gchar *seg = g_strndup (seg_start, p - seg_start);
@@ -826,26 +834,66 @@ colour_split_full_html (const gchar *full_html, glong *n_rows_out)
 }
 
 
+/* Normalize a row text for comparison: tabs expand to spaces up
+ * to the next multiple-of-8 column (the plain-text API and
+ * get_text_range do not agree on whether a tab cell comes back
+ * as '\t' or as spaces), NBSP becomes a plain space, and
+ * trailing whitespace is dropped. */
+static gchar *
+colour_normalize_row_text (const gchar *text)
+{
+  GString *out = g_string_new ("");
+  const gchar *p = text;
+  glong col = 0;
+  gsize len;
+
+  while (*p != '\0')
+    {
+      gunichar ch = g_utf8_get_char (p);
+      const gchar *next = g_utf8_next_char (p);
+      if (ch == '\t')
+        {
+          glong spaces = 8 - (col % 8);
+          glong s;
+          for (s = 0; s < spaces; s++)
+            g_string_append_c (out, ' ');
+          col += spaces;
+        }
+      else if (ch == '\r' || ch == '\n')
+        break;
+      else if (ch == 0x00A0)
+        {
+          g_string_append_c (out, ' ');
+          col += 1;
+        }
+      else
+        {
+          g_string_append_len (out, p, next - p);
+          col += colour_char_width (ch);
+        }
+      p = next;
+    }
+  len = out->len;
+  while (len > 0 && out->str[len - 1] == ' ')
+    out->str[--len] = '\0';
+  g_string_set_size (out, len);
+  return g_string_free (out, FALSE);
+}
+
 /* Does range_text (as returned by get_text_range, possibly with a
- * trailing newline) describe the same row as plain_line?  Trailing
- * whitespace is ignored on both sides; any other difference means
- * a different row. */
+ * trailing newline) describe the same row as plain_line?  Compared
+ * after normalization (tabs, NBSP, trailing whitespace); any other
+ * difference means a different row. */
 static gboolean
 colour_range_text_matches (const gchar *range_text,
                            const gchar *plain_line)
 {
   gchar *r, *pl;
   gboolean ok;
-  gsize len;
   if (range_text == NULL || plain_line == NULL)
     return FALSE;
-  r = g_strdup (range_text);
-  pl = g_strdup (plain_line);
-  g_strchomp (r);
-  len = strlen (pl);
-  while (len > 0 && (pl[len - 1] == ' ' || pl[len - 1] == '\t'
-                     || pl[len - 1] == '\r' || pl[len - 1] == '\n'))
-    pl[--len] = '\0';
+  r = colour_normalize_row_text (range_text);
+  pl = colour_normalize_row_text (plain_line);
   ok = (g_strcmp0 (r, pl) == 0);
   g_free (r);
   g_free (pl);
@@ -977,8 +1025,9 @@ colour_html_snapshot (VteTerminal *terminal,
  * segfaulted the host on VTE 0.68 (and the same flood segfaulted
  * the HTML backend through the plain-line misalignment alone).
  * Reproduced in CI 2026-12-17 on ubuntu-22.04 and ubuntu-24.04.
- * If no base validates, rows get default runs: text stays
- * correct, colours are lost, nothing scans. */
+ * If no base validates, fall back to first_visible and let the
+ * per-row text check decide row by row: validation failure must
+ * never strip colour from the whole screen. */
 
 /* Cached alt base for one terminal, validated by probe on every
  * snapshot that uses it, cleared when the terminal dies. */
@@ -1055,6 +1104,29 @@ colour_base_validates (VteTerminal *terminal, glong base,
   return TRUE;
 }
 
+/* A row of plain printable ASCII: its text representation is
+ * identical in every VTE text API, so it makes a reliable probe
+ * for base discovery.  Rows with wide/combining/ambiguous glyphs
+ * or tabs can mismatch at the CORRECT base through representation
+ * differences alone; probing with them must not be allowed to
+ * reject the right base (2026-12-17: colour missing on a real
+ * 22.04 host while ASCII CI content passed). */
+static gboolean
+colour_plain_row_simple (const gchar *text)
+{
+  const gchar *q = text;
+  gboolean any = FALSE;
+  while (q != NULL && *q != '\0')
+    {
+      if (*q < 0x20 || *q > 0x7E)
+        return FALSE;
+      if (*q != ' ')
+        any = TRUE;
+      q++;
+    }
+  return any;
+}
+
 static glong
 colour_attributes_base (VteTerminal *terminal,
                         glong first_visible,
@@ -1064,18 +1136,30 @@ colour_attributes_base (VteTerminal *terminal,
 {
   glong probe_i = -1, second_i = -1;
   glong i, base;
+  int pass;
 
-  for (i = 0; i < rows; i++)
+  /* Prefer simple ASCII probe rows; fall back to any non-empty
+   * row when the screen has none. */
+  for (pass = 0; pass < 2 && probe_i < 0; pass++)
     {
-      if (!colour_plain_row_nonempty (out_rows[i].text))
-        continue;
-      if (probe_i < 0)
-        probe_i = i;
-      else
+      for (i = 0; i < rows; i++)
         {
-          second_i = i;
-          break;
+          gboolean usable = (pass == 0)
+              ? colour_plain_row_simple (out_rows[i].text)
+              : colour_plain_row_nonempty (out_rows[i].text);
+          if (!usable)
+            continue;
+          if (probe_i < 0)
+            probe_i = i;
+          else
+            {
+              second_i = i;
+              break;
+            }
         }
+      /* One simple row only: probe with it alone (second_i stays
+       * -1) rather than letting an exotic second row veto the
+       * correct base. */
     }
   if (probe_i < 0)
     {
@@ -1124,7 +1208,15 @@ colour_attributes_base (VteTerminal *terminal,
         }
     }
 
-  return -1;
+  /* No candidate validated.  Do NOT return -1: that stripped
+   * colour from EVERY row (default runs + host-default fill =
+   * correct background, all foreground colour gone -- reported
+   * 2026-12-17 on a real 22.04 host).  Fall back to the normal
+   * base anyway: rows whose text matches there get their
+   * attributes, mismatching rows get default runs.  Worst case
+   * is the old monochrome, never worse, and in the common
+   * representation-mismatch case most rows colour correctly. */
+  return first_visible;
 }
 
 static gboolean
