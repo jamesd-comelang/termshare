@@ -677,16 +677,23 @@ main (int argc, char **argv)
                   "path/component/file-name-%04d.txt", i, i);
         vte_terminal_feed (t2, buf, -1);
         if (i % 500 == 499)
-          pump ();
+          {
+            pump ();
+            printf ("flood fed %d\n", i + 1);
+            fflush (stdout);
+          }
       }
     pump ();
     fv2 = term_first_visible (t2);
     printf ("flood first_visible=%ld\n", fv2);
+    fflush (stdout);
     {
       gint64 start = g_get_monotonic_time ();
       int s;
       for (s = 0; s < 5; s++)
         {
+          printf ("flood snapshot %d start\n", s);
+          fflush (stdout);
           if (!terminal_share_colour_snapshot (t2, fv2, 40, 12, &snap2))
             {
               check (0, "flood snapshot returned TRUE");
