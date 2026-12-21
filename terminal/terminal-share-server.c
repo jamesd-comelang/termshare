@@ -267,6 +267,20 @@ share_server_send_tabbar (TerminalShareServer *server)
 /* Snapshot / diff                                                     */
 /* ------------------------------------------------------------------ */
 
+/* Host background as "rrggbb" for the SYNC header, or NULL when
+ * the host has no recorded default colours (field omitted, old
+ * behaviour).  Caller frees. */
+static gchar *
+share_server_host_bg (TerminalShareServer *server)
+{
+  guint8 r, g, b;
+  if (server->attached_screen == NULL
+      || !terminal_screen_get_share_background (server->attached_screen,
+                                                &r, &g, &b))
+    return NULL;
+  return g_strdup_printf ("%02x%02x%02x", r, g, b);
+}
+
 static void
 share_server_send_sync_with (TerminalShareServer *server,
                              glong cols,
@@ -277,12 +291,23 @@ share_server_send_sync_with (TerminalShareServer *server,
 {
   GString *s;
   GString *tabbar;
+  gchar *host_bg;
   glong i;
 
   tabbar = share_server_build_tabbar (server, server->attached_window);
+  host_bg = share_server_host_bg (server);
   s = g_string_new ("");
-  g_string_append_printf (s, "SYNC %ld %ld %ld %ld\n",
-                          cols, rows, cursor_col, cursor_row);
+  /* Optional trailing background field: old clients sscanf the
+   * first 4 fields and ignore it; new clients fill the panel
+   * outside the grid with this colour. */
+  if (host_bg != NULL)
+    g_string_append_printf (s, "SYNC %ld %ld %ld %ld %s\n",
+                            cols, rows, cursor_col, cursor_row,
+                            host_bg);
+  else
+    g_string_append_printf (s, "SYNC %ld %ld %ld %ld\n",
+                            cols, rows, cursor_col, cursor_row);
+  g_free (host_bg);
   g_string_append (s, tabbar->str);
   for (i = 0; i < rows; i++)
     g_string_append_printf (s, "%s\n", lines[i]);

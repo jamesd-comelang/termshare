@@ -203,6 +203,17 @@ terminal_screen_get_share_snapshot_coloured (TerminalScreen *screen,
                                              glong *cursor_row,
                                              gchar ***lines_out);
 
+/* termshare: the host default background colour recorded for the
+ * coloured snapshot (same source as apply_defaults), for the
+ * SYNC frame's optional background field: the client fills the
+ * panel outside the grid with it.  FALSE when the host has no
+ * recorded defaults; the server then omits the field. */
+gboolean
+terminal_screen_get_share_background (TerminalScreen *screen,
+                                      guint8 *bg_r,
+                                      guint8 *bg_g,
+                                      guint8 *bg_b);
+
 const gchar *
 terminal_screen_get_custom_fg_color (TerminalScreen *screen);
 

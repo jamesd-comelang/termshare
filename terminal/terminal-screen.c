@@ -3419,6 +3419,36 @@ terminal_screen_get_share_snapshot_coloured (TerminalScreen *screen,
 
 
 
+gboolean
+terminal_screen_get_share_background (TerminalScreen *screen,
+                                      guint8 *bg_r,
+                                      guint8 *bg_g,
+                                      guint8 *bg_b)
+{
+  g_return_val_if_fail (TERMINAL_IS_SCREEN (screen), FALSE);
+
+  /* Same recorded default colours apply_defaults() uses in the
+   * coloured snapshot, so the SYNC background the client fills
+   * outside the grid with always matches the grid's own default
+   * background.  FALSE when the host has no recorded defaults
+   * (invalid palette path): the server then omits the field and
+   * the client skips the fill, as before. */
+  if (!screen->has_default_colors)
+    return FALSE;
+  if (bg_r != NULL)
+    *bg_r = (guint8) CLAMP (screen->background_color.red * 255.0 + 0.5,
+                            0, 255);
+  if (bg_g != NULL)
+    *bg_g = (guint8) CLAMP (screen->background_color.green * 255.0 + 0.5,
+                            0, 255);
+  if (bg_b != NULL)
+    *bg_b = (guint8) CLAMP (screen->background_color.blue * 255.0 + 0.5,
+                            0, 255);
+  return TRUE;
+}
+
+
+
 const gchar *
 terminal_screen_get_custom_fg_color (TerminalScreen *screen)
 {

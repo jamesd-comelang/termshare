@@ -101,6 +101,13 @@ typedef struct
   gchar **grid;
   glong grid_cols;
   glong grid_rows;
+  /* Host default background from the SYNC header's optional
+   * trailing field.  Unset (old host, or host with no recorded
+   * defaults) means: skip the outside-grid fill, old behaviour. */
+  gboolean host_bg_set;
+  guint8 host_bg_r;
+  guint8 host_bg_g;
+  guint8 host_bg_b;
   glong cursor_col;
   glong cursor_row;
   gchar **tabs;
@@ -228,7 +235,28 @@ client_write (const gchar *data, gsize len)
     }
 }
 
+/* Append n spaces painted with the host background, so panel
+ * area outside the host grid (right of grid_cols, below the
+ * grid, menu row) shows the host background instead of the
+ * remote terminal's own.  No-op when the host sent no
+ * background (old host) or n <= 0 (client exactly fits, or is
+ * smaller than, the grid). */
 static void
+client_append_bg_fill (GString *out, Client *c, glong n)
+{
+  glong i;
+  if (!c->host_bg_set || n <= 0)
+    return;
+  g_string_append_printf (out, "\e[48;2;%u;%u;%um",
+                          c->host_bg_r, c->host_bg_g, c->host_bg_b);
+  for (i = 0; i < n; i++)
+    g_string_append_c (out, ' ');
+  g_string_append (out, "\e[0m");
+}
+
+/* Render one grid row; returns visible cells rendered, so the
+ * caller can fill from there to the client width. */
+static glong
 client_render_row_text (GString *out, glong row, const gchar *text,
                         glong width)
 {
@@ -278,29 +306,46 @@ client_render_row_text (GString *out, glong row, const gchar *text,
         }
     }
   g_string_append (out, "\e[0m");
+  return cells;
 }
 
 static void
 client_render_menu (GString *out, Client *c)
 {
   gchar *menu;
+  glong cells;
   if (c->grid_cols > 0
       && (glong) g_utf8_strlen (TERMSHARE_MENU_TEXT, -1) > c->grid_cols)
     menu = g_utf8_substring (TERMSHARE_MENU_TEXT, 0, c->grid_cols);
   else
     menu = g_strdup (TERMSHARE_MENU_TEXT);
-  g_string_append_printf (out, "\e[1;1H\e[K\e[2m%s\e[0m", menu);
+  cells = (glong) g_utf8_strlen (menu, -1);
+  g_string_append (out, "\e[1;1H\e[K");
+  if (c->host_bg_set)
+    g_string_append_printf (out, "\e[2;48;2;%u;%u;%um",
+                            c->host_bg_r, c->host_bg_g, c->host_bg_b);
+  else
+    g_string_append (out, "\e[2m");
+  g_string_append_printf (out, "%s\e[0m", menu);
   g_free (menu);
+  /* Menu row background covers the whole panel width. */
+  client_append_bg_fill (out, c, c->client_cols - cells);
 }
 
 static void
 client_render_indicator (GString *out, Client *c)
 {
   glong i, width = c->grid_cols;
-  g_string_append (out, "\e[2;1H\e[K\e[32m");
+  g_string_append (out, "\e[2;1H\e[K");
+  if (c->host_bg_set)
+    g_string_append_printf (out, "\e[32;48;2;%u;%u;%um",
+                            c->host_bg_r, c->host_bg_g, c->host_bg_b);
+  else
+    g_string_append (out, "\e[32m");
   for (i = 0; i < width; i++)
     g_string_append (out, "─");
   g_string_append (out, "\e[0m");
+  client_append_bg_fill (out, c, c->client_cols - width);
 }
 
 /* ------------------------------------------------------------------ */
@@ -463,6 +508,7 @@ client_render_tabbar (GString *out, Client *c)
   if (c->n_tabs <= 0)
     {
       g_string_append (out, "\e[0m");
+      client_append_bg_fill (out, c, c->client_cols);
       return;
     }
 
@@ -764,6 +810,8 @@ client_render_tabbar (GString *out, Client *c)
         g_string_append_c (out, ' ');
     }
   g_string_append (out, "\e[0m");
+  /* Right of the grid: host background, not remote. */
+  client_append_bg_fill (out, c, c->client_cols - width);
 
 done:
   for (i = 0; i < c->n_tabs; i++)
@@ -833,12 +881,33 @@ client_render_full (Client *c)
   for (i = first; i < c->grid_rows; i++)
     {
       glong row = TERMSHARE_CHROME_ROWS + (i - first);
+      glong cells;
       if (row >= c->client_rows)
         break;
-      client_render_row_text (out, row,
-                              (c->grid != NULL) ? c->grid[i] : "",
-                              c->grid_cols);
+      cells = client_render_row_text (out, row,
+                                      (c->grid != NULL) ? c->grid[i] : "",
+                                      c->grid_cols);
+      /* Right of the grid (remote wider than host maximum):
+       * host background.  Within grid_cols the server's padded
+       * rows already paint each cell, including any row-specific
+       * background. */
+      client_append_bg_fill (out, c, c->client_cols - cells);
     }
+  /* Below the grid (remote taller than host maximum): whole
+   * rows of host background, so no remote-background band is
+   * left at the bottom of the panel. */
+  {
+    glong rendered = c->grid_rows - first;
+    glong row;
+    if (rendered < 0)
+      rendered = 0;
+    for (row = TERMSHARE_CHROME_ROWS + rendered;
+         row < c->client_rows; row++)
+      {
+        g_string_append_printf (out, "\e[%ld;1H\e[K", row + 1);
+        client_append_bg_fill (out, c, c->client_cols);
+      }
+  }
   client_move_cursor (out, c);
   client_write (out->str, out->len);
   g_string_free (out, TRUE);
@@ -1118,9 +1187,14 @@ client_menu_render (Client *c)
       gchar *plain = client_menu_strip_label (top->label);
       glong cell_width = client_visible_width (plain) + 2;
       title_x[t] = x;
-      g_string_append (out, (gint) t == c->menu_top
-                                ? "\e[1;7m"
-                                : "\e[2m");
+      if ((gint) t == c->menu_top)
+        g_string_append (out, "\e[1;7m");
+      else if (c->host_bg_set)
+        g_string_append_printf (out, "\e[2;48;2;%u;%u;%um",
+                                c->host_bg_r, c->host_bg_g,
+                                c->host_bg_b);
+      else
+        g_string_append (out, "\e[2m");
       g_string_append_c (out, ' ');
       client_menu_append_truncated (
           out, display,
@@ -1130,6 +1204,9 @@ client_menu_render (Client *c)
       g_free (display);
       g_free (plain);
     }
+  /* The erase above cleared the menu row; repaint the rest of
+   * it with the host background. */
+  client_append_bg_fill (out, c, c->client_cols - x);
 
   list = client_menu_current_list (c);
   if (list == NULL || list->len == 0)
@@ -1868,11 +1945,30 @@ client_frame_cb (const guint8 *data, gsize len, gpointer user_data)
       if (c->menu_mode)
         client_menu_exit (c, FALSE);
       glong cols = 0, rows = 0, cur_col = 0, cur_row = 0;
-      if (sscanf (lines[0], "SYNC %ld %ld %ld %ld", &cols, &rows,
-                  &cur_col, &cur_row) == 4
+      gchar bg_hex[7] = "";
+      gint n_fields = sscanf (lines[0], "SYNC %ld %ld %ld %ld %6s",
+                              &cols, &rows, &cur_col, &cur_row,
+                              bg_hex);
+      if (n_fields >= 4
           && n_lines >= 2
           && client_parse_tabbar_line (c, lines[1]))
         {
+          /* Optional host background (rrggbb): absent or garbled
+           * means old host / no recorded defaults -- skip the
+           * outside-grid fill, old behaviour. */
+          c->host_bg_set = FALSE;
+          if (n_fields == 5 && strlen (bg_hex) == 6)
+            {
+              gchar *end = NULL;
+              gulong v = strtoul (bg_hex, &end, 16);
+              if (end != NULL && *end == '\0')
+                {
+                  c->host_bg_r = (guint8) ((v >> 16) & 0xff);
+                  c->host_bg_g = (guint8) ((v >> 8) & 0xff);
+                  c->host_bg_b = (guint8) (v & 0xff);
+                  c->host_bg_set = TRUE;
+                }
+            }
           /* Grid lines are lines[2 .. 2+rows-1]; missing lines are
            * treated as empty, extra lines are ignored. */
           gchar **grid = g_new0 (gchar *, rows > 0 ? rows : 1);
@@ -1926,9 +2022,15 @@ client_frame_cb (const guint8 *data, gsize len, gpointer user_data)
                    * the overlay owns the screen, and the stored
                    * grid is redrawn when menu mode exits. */
                   if (row >= first && !c->menu_mode)
-                    client_render_row_text (
-                        out, TERMSHARE_CHROME_ROWS + (row - first),
-                        tab + 1, c->grid_cols);
+                    {
+                      glong cells = client_render_row_text (
+                          out, TERMSHARE_CHROME_ROWS + (row - first),
+                          tab + 1, c->grid_cols);
+                      /* Keep the right-of-grid host background
+                       * (the row erase above cleared it). */
+                      client_append_bg_fill (out, c,
+                                             c->client_cols - cells);
+                    }
                   changed = TRUE;
                 }
             }

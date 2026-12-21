@@ -92,7 +92,13 @@ remote. On attach and on remote resize, per dimension:
   (`min(host_max_cols, remote_cols)`,
   `min(host_max_rows, remote_rows - 3)`);
 - remote bigger: that dimension keeps the host size, and the client
-  leaves the extra space blank.
+  fills the extra space (right of the grid, below the grid, menu
+  row) with the host background colour, sent as the optional
+  trailing `SYNC ... <bg-rrggbb>` field. Grid rows themselves are
+  padded to the full grid width server-side, so blank/trailing
+  cells paint the host background too. An old host without the
+  field leaves the extra space in the remote terminal's own
+  background, as before.
 
 On disconnect, the host grid is restored to its pre-attach size,
 unless the host user resized locally while the remote was attached,

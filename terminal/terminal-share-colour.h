@@ -142,7 +142,11 @@ terminal_share_colour_snapshot_free (TerminalShareColourRow *rows,
  * output would resend every row on every update.  SGR order is
  * fixed: reset, fg (38;2;R;G;B if set), bg (48;2;R;G;B if set),
  * bold (1), italic (3), underline (4), strikethrough (9),
- * reverse (7), dim (2).  Default runs emit only the reset. */
+ * reverse (7), dim (2).  Default runs emit only the reset.
+ * The row is padded to exactly cols cells with spaces carrying
+ * the trailing runs' attributes (never more than cols cells), so
+ * blank/trailing cells paint the host background on the remote
+ * terminal instead of showing the remote terminal's own. */
 /* Fill in any unset colours in every run of every row with the
  * given host default colours, leaving explicitly-set colours
  * untouched.  This is how the sharing server stops a remote grid

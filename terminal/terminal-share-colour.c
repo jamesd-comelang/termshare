@@ -1504,6 +1504,29 @@ terminal_share_colour_apply_defaults (TerminalShareColourRow *rows,
       }
 }
 
+/* Emit a run change (including to/from default): reset, then the
+ * new run's SGR if it is not default.  No-op when run already
+ * matches the current state. */
+static void
+colour_emit_run_change (GString *out,
+                        const TerminalShareColourRun *run,
+                        const TerminalShareColourRun **cur,
+                        gboolean *have_cur)
+{
+  if (!*have_cur || run != *cur
+      || (run == NULL && *cur != NULL)
+      || (run != NULL && *cur == NULL)
+      || (run != NULL && *cur != NULL
+          && !colour_attr_equal (run, *cur)))
+    {
+      g_string_append (out, "\e[0m");
+      if (run != NULL)
+        colour_append_run_sgr (out, run);
+      *cur = run;
+      *have_cur = TRUE;
+    }
+}
+
 gchar *
 terminal_share_colour_row_to_sgr (const TerminalShareColourRow *row,
                                   glong cols)
@@ -1515,9 +1538,9 @@ terminal_share_colour_row_to_sgr (const TerminalShareColourRow *row,
   const TerminalShareColourRun *cur = NULL;
   gboolean have_cur = FALSE;
 
-  (void) cols;
   g_return_val_if_fail (row != NULL, NULL);
   g_return_val_if_fail (row->text != NULL, NULL);
+  g_return_val_if_fail (cols >= 0, NULL);
 
   out = g_string_new (""); /* first run change adds the leading reset */
   p = row->text;
@@ -1528,20 +1551,13 @@ terminal_share_colour_row_to_sgr (const TerminalShareColourRow *row,
       const TerminalShareColourRun *run = colour_run_at (row, col, &idx);
       gint w = colour_char_width (ch);
 
-      if (!have_cur || run != cur
-          || (run == NULL && cur != NULL)
-          || (run != NULL && cur == NULL)
-          || (run != NULL && cur != NULL
-              && !colour_attr_equal (run, cur)))
-        {
-          /* Run change (including to/from default): reset, then
-           * the new run's SGR if it is not default. */
-          g_string_append (out, "\e[0m");
-          if (run != NULL)
-            colour_append_run_sgr (out, run);
-          cur = run;
-          have_cur = TRUE;
-        }
+      /* Never emit past cols cells: a wide character straddling
+       * the edge is dropped and the padding below fills its cell
+       * with a space, exactly as the host grid shows it. */
+      if (w > 0 && col + w > cols)
+        break;
+
+      colour_emit_run_change (out, run, &cur, &have_cur);
 
       /* Control characters other than printable text would corrupt
        * the wire protocol (tab/newline delimit fields/lines) or
@@ -1558,6 +1574,25 @@ terminal_share_colour_row_to_sgr (const TerminalShareColourRow *row,
       col += w;
       p = next;
     }
+
+  /* Pad to exactly cols cells with spaces carrying the attributes
+   * of the run covering each trailing cell (the last run extends
+   * if runs end before cols; a blank row's default run, filled
+   * with the host colours by apply_defaults, paints the whole
+   * row host-background).  Without this, trailing/blank cells
+   * emit nothing and the client erases them with the REMOTE
+   * terminal's background, so the grid background only covered
+   * text cells (2026-12-21). */
+  while (col < cols)
+    {
+      const TerminalShareColourRun *run = colour_run_at (row, col, &idx);
+      if (run == NULL && row->n_runs > 0 && idx >= row->n_runs)
+        run = &row->runs[row->n_runs - 1];
+      colour_emit_run_change (out, run, &cur, &have_cur);
+      g_string_append_c (out, ' ');
+      col++;
+    }
+
   g_string_append (out, "\e[0m");
   return g_string_free (out, FALSE);
 }

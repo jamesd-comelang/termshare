@@ -62,7 +62,7 @@
  * Server -> client:
  *   WELCOME 1\n
  *   LIST\nWINDOW <id>\t<title>\nTAB <window-id>\t<tab-id>\t<active 0/1>\t<title>\nEND\n
- *   SYNC <cols> <rows> <cursor-col> <cursor-row>\n
+ *   SYNC <cols> <rows> <cursor-col> <cursor-row> [<bg-rrggbb>]\n
  *   TABBAR <active-index> <close-buttons 0/1>\t<title>\t<title>...\n
  *     (close-buttons is the host's misc-tab-close-buttons
  *     preference, kept for protocol compatibility; current
@@ -72,7 +72,15 @@
  *   <grid row 0>\n ... <grid row rows-1>\n
  *     (cols/rows are the grid size; cursor-row is a visible row;
  *     the TABBAR line and exactly <rows> grid lines follow the SYNC
- *     line in the same frame)
+ *     line in the same frame.  Grid lines are padded to exactly
+ *     <cols> cells with spaces carrying the trailing runs'
+ *     attributes, so blank/trailing cells paint the host
+ *     background.  <bg-rrggbb> is the optional host default
+ *     background as 6 hex digits, no '#', omitted when the host
+ *     has no recorded defaults: the client fills the panel
+ *     outside the grid (right of <cols>, below the grid, menu
+ *     row) with it, and skips the fill when absent.  Old clients
+ *     sscanf the first 4 SYNC fields and ignore the background)
  *   UPDATE <cursor-col> <cursor-row>\nROW <row>\t<text>\n...
  *     (zero or more ROW lines; no ROW lines means cursor-only move)
  *   SIZE <cols> <rows>\n       (grid size changed; a SYNC follows)

@@ -183,6 +183,34 @@ row_cells (const char *text)
   return cells;
 }
 
+/* Visible cells in an SGR-encoded row: CSI sequences count 0,
+ * wide characters 2, everything else 1. */
+static glong
+sgr_cells (const char *sgr)
+{
+  glong cells = 0;
+  const gchar *p = sgr;
+  if (p == NULL)
+    return 0;
+  while (*p)
+    {
+      if (p[0] == '\e' && p[1] == '[')
+        {
+          p += 2;
+          while (*p && !(*p >= 0x40 && *p <= 0x7e))
+            p++;
+          if (*p)
+            p++;
+        }
+      else
+        {
+          cells += g_unichar_iswide (g_utf8_get_char (p)) ? 2 : 1;
+          p = g_utf8_next_char (p);
+        }
+    }
+  return cells;
+}
+
 static glong
 term_first_visible (VteTerminal *term)
 {
@@ -620,6 +648,74 @@ main (int argc, char **argv)
     check (sgr != NULL && strstr (sgr, "38;2;10;20;30;48;2;40;50;60") != NULL
            && strstr (sgr, "38;2;70;80;90;48;2;40;50;60") != NULL,
            "apply_defaults SGR carries host fg+bg");
+    g_free (sgr);
+  }
+
+  /* Row padding (remote BG did not cover the panel, 2026-12-21):
+   * row_to_sgr pads to exactly cols cells with spaces carrying
+   * the trailing run's background; a blank row is full-width
+   * host-background spaces; wide chars count 2; overlong text
+   * never exceeds cols. */
+  {
+    TerminalShareColourRow row;
+    TerminalShareColourRun runs[1];
+    gchar *sgr;
+    gsize len;
+
+    /* Short text, explicit bg run covering only the text: the
+     * trailing run extends over the padding. */
+    memset (&row, 0, sizeof (row));
+    memset (runs, 0, sizeof (runs));
+    row.text = "ab";
+    row.runs = runs;
+    row.n_runs = 1;
+    runs[0].start_col = 0; runs[0].end_col = 2;
+    runs[0].bg_set = TRUE; runs[0].bg_r = 40; runs[0].bg_g = 50; runs[0].bg_b = 60;
+    sgr = terminal_share_colour_row_to_sgr (&row, 10);
+    len = sgr ? strlen (sgr) : 0;
+    check (sgr != NULL && sgr_cells (sgr) == 10,
+           "padded row is exactly cols cells");
+    check (sgr != NULL && strstr (sgr, "48;2;40;50;60") != NULL
+           && len > 12 && strncmp (sgr + len - 12, "        \e[0m", 12) == 0,
+           "trailing padding spaces carry trailing run bg");
+    g_free (sgr);
+
+    /* Blank row: default run filled by apply_defaults. */
+    memset (&row, 0, sizeof (row));
+    memset (runs, 0, sizeof (runs));
+    row.text = "";
+    row.runs = runs;
+    row.n_runs = 1;
+    runs[0].start_col = 0; runs[0].end_col = 10;
+    terminal_share_colour_apply_defaults (&row, 1, 70, 80, 90, 44, 44, 44);
+    sgr = terminal_share_colour_row_to_sgr (&row, 10);
+    check (sgr != NULL && sgr_cells (sgr) == 10
+           && strstr (sgr, "48;2;44;44;44") != NULL,
+           "blank row is full-width host-bg spaces");
+    g_free (sgr);
+
+    /* Wide characters: 2 chars = 4 cells, padded to 10. */
+    memset (&row, 0, sizeof (row));
+    memset (runs, 0, sizeof (runs));
+    row.text = "\xe4\xb8\xad\xe6\x96\x87"; /* two wide chars */
+    row.runs = runs;
+    row.n_runs = 1;
+    runs[0].start_col = 0; runs[0].end_col = 4;
+    runs[0].bg_set = TRUE; runs[0].bg_r = 1; runs[0].bg_g = 2; runs[0].bg_b = 3;
+    sgr = terminal_share_colour_row_to_sgr (&row, 10);
+    check (sgr != NULL && sgr_cells (sgr) == 10,
+           "wide-char row padded by cells, not chars");
+    g_free (sgr);
+
+    /* Overlong text never exceeds cols. */
+    memset (&row, 0, sizeof (row));
+    row.text = "0123456789ABCDEFGHIJ";
+    row.runs = runs;
+    row.n_runs = 1;
+    runs[0].start_col = 0; runs[0].end_col = 20;
+    sgr = terminal_share_colour_row_to_sgr (&row, 10);
+    check (sgr != NULL && sgr_cells (sgr) == 10,
+           "overlong row truncated to cols cells");
     g_free (sgr);
   }
 
