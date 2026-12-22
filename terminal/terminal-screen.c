@@ -3311,7 +3311,16 @@ terminal_screen_get_share_snapshot (TerminalScreen *screen,
   if (cursor_col != NULL)
     *cursor_col = CLAMP (col, 0, n_cols - 1);
   if (cursor_row != NULL)
-    *cursor_row = CLAMP (abs_row - first_visible, 0, n_rows - 1);
+    /* abs_row - first_visible desyncs when the scrollback cap
+     * trims and in the alt screen; the helper derives the true
+     * visible row from the ATK caret (see terminal-share-colour.h).
+     * The clamped value is only its fallback.  The result may be
+     * n_rows when the cursor is below the visible view (host
+     * scrolled up): the client hides the cursor then, instead of
+     * showing it clamped onto the bottom row. */
+    *cursor_row = terminal_share_cursor_visible_row (
+        terminal, n_cols, n_rows,
+        CLAMP (abs_row - first_visible, 0, n_rows - 1));
   return TRUE;
 }
 
@@ -3413,7 +3422,16 @@ terminal_screen_get_share_snapshot_coloured (TerminalScreen *screen,
   if (cursor_col != NULL)
     *cursor_col = CLAMP (col, 0, n_cols - 1);
   if (cursor_row != NULL)
-    *cursor_row = CLAMP (abs_row - first_visible, 0, n_rows - 1);
+    /* abs_row - first_visible desyncs when the scrollback cap
+     * trims and in the alt screen; the helper derives the true
+     * visible row from the ATK caret (see terminal-share-colour.h).
+     * The clamped value is only its fallback.  The result may be
+     * n_rows when the cursor is below the visible view (host
+     * scrolled up): the client hides the cursor then, instead of
+     * showing it clamped onto the bottom row. */
+    *cursor_row = terminal_share_cursor_visible_row (
+        terminal, n_cols, n_rows,
+        CLAMP (abs_row - first_visible, 0, n_rows - 1));
   return TRUE;
 }
 

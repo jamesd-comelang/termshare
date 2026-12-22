@@ -1140,6 +1140,9 @@ main (int argc, char **argv)
     gtk_container_add (GTK_CONTAINER (win5), tw5);
     gtk_widget_show_all (win5);
     pump ();
+    /* expected cursor row override for cases where the needle
+     * line is not the cursor line; -2 = use prompt_idx */
+    glong cursor2_expected = -2;
 
 #define CURSOR_CASE2(label, needle)                                   \
     do {                                                              \
@@ -1157,9 +1160,9 @@ main (int argc, char **argv)
       if (fv5 < 0) fv5 = 0;                                           \
       if (fv5 > abs5) fv5 = abs5;                                     \
       raw5 = abs5 - fv5;                                              \
-      crow5 = raw5;                                                   \
-      if (crow5 < 0) crow5 = 0;                                       \
-      if (crow5 > rows5 - 1) crow5 = rows5 - 1;                       \
+      crow5 = terminal_share_cursor_visible_row (                     \
+          t5, cols5, rows5,                                           \
+          raw5 < 0 ? 0 : raw5 > rows5 - 1 ? rows5 - 1 : raw5);        \
       if (terminal_share_colour_snapshot (t5, fv5, cols5, rows5,      \
                                           &snap5))                    \
         {                                                             \
@@ -1182,11 +1185,15 @@ main (int argc, char **argv)
                     snap5[r5].text ? snap5[r5].text : "(null)",       \
                     r5 == crow5 ? "  <-- cursor_row" : "",            \
                     r5 == pidx5 ? "  <-- prompt" : "");               \
-          if (pidx5 >= 0)                                             \
+          if (cursor2_expected != -2)                                 \
+            check (crow5 == cursor2_expected,                         \
+                   "cursor2: cursor_row == expected (" label ")");    \
+          else if (pidx5 >= 0)                                        \
             check (pidx5 == crow5,                                    \
                    "cursor2: prompt_idx == cursor_row (" label ")");  \
           else                                                        \
             note ("cursor2: prompt not in snapshot (" label ")");     \
+          cursor2_expected = -2;                                      \
           terminal_share_colour_snapshot_free (snap5, rows5);         \
         }                                                             \
       else                                                            \
@@ -1242,8 +1249,10 @@ main (int argc, char **argv)
                                   gtk_adjustment_get_value (a5) - 8);
     }
     pump ();
+    cursor2_expected = 24;
     CURSOR_CASE2 ("scrolled-up-8", "PROMPTH$");
     vte_terminal_feed (t5, "\r\nNEWOUT1\r\nNEWOUT2\r\nPROMPTI$ ", -1);
+    cursor2_expected = 24;
     CURSOR_CASE2 ("scrolled-up-8-new-output", "PROMPTI$");
     {
       GtkAdjustment *a5 = gtk_scrollable_get_vadjustment (
@@ -1279,6 +1288,7 @@ main (int argc, char **argv)
     pump ();
     CURSOR_CASE2 ("full-scrollback-bottom", "PROMPTJ$");
     vte_terminal_feed (t5, "\x1b[8A", -1); /* cursor 8 above bottom */
+    cursor2_expected = 15;
     CURSOR_CASE2 ("full-scrollback-cursor-up-8", "PROMPTJ$");
     vte_terminal_feed (t5, "\x1b[8B", -1);
     vte_terminal_set_size (t5, 80, 24); /* same size: realign? */
@@ -1389,6 +1399,7 @@ main (int argc, char **argv)
     CURSOR_CASE2 ("small-scrollback-bottom", "PROMPTS$");
     vte_terminal_feed (t5, "\x1b[?1049h\x1b[23;1H> INPUTS"
                            "\x1b[24;1HSTATUS\x1b[23;3H", -1);
+    cursor2_expected = 22;
     CURSOR_CASE2 ("alt-small-scrollback-input-row", "INPUTS");
     vte_terminal_feed (t5, "\x1b[?1049l", -1);
     vte_terminal_reset (t5, TRUE, TRUE);
@@ -1396,6 +1407,7 @@ main (int argc, char **argv)
     vte_terminal_feed (t5, "PROMPT0$ ", -1);
     vte_terminal_feed (t5, "\x1b[?1049h\x1b[23;1H> INPUT0"
                            "\x1b[24;1HSTATUS\x1b[23;3H", -1);
+    cursor2_expected = 22;
     CURSOR_CASE2 ("alt-no-scrollback-input-row", "INPUT0");
     vte_terminal_feed (t5, "\x1b[?1049l", -1);
     pump ();
