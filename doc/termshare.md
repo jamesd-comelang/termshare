@@ -126,17 +126,25 @@ off. That is a host-owner override, not a remote resize.
 Some consoles report a pty size that lies about the visual area
 (a web SSH console reported 80x23 in a much larger area, so the
 host faithfully shrank to 80x20).  Before attaching, the client
-prints its local console size and asks the terminal itself
-(CSI 18t, answered `CSI 8;rows;cols t` by xterm/xterm.js); if
-the terminal's answer differs from the pty size, the answer
-wins and both sizes are printed.  No answer within ~150 ms
-falls back to the pty size silently, and keystrokes typed
-during the query are replayed after attach.  Once the terminal
-has answered, its answer is authoritative for the session:
-pty size changes never override it (the web console flips its
-pty to 80x23 during attach), and SIGWINCH re-queries the
-terminal, updating the size only from a fresh answer (the
-answer is stripped from input, never forwarded).
+asks the terminal itself (CSI 18t, answered
+`CSI 8;rows;cols t` by xterm/xterm.js) and prints its local
+console size with its source (`override`, `terminal`, or
+`pty`), both reported sizes, and the size it will use.  The
+terminal's answer wins over the pty size; no answer within
+~150 ms falls back to the pty size, and keystrokes typed
+during the query are replayed after attach.  Whatever size is
+determined and printed before attach is frozen as the session
+size and is what `RESIZE` sends, sticky against later pty
+size flips (the web console flips its pty to 80x23 during
+attach, whether the printed size came from the terminal's
+answer or from the pty alone).  SIGWINCH re-queries the
+terminal, updating the session size only from a fresh answer
+(the answer is stripped from input, never forwarded); no
+answer keeps the session size.  Tradeoff: a genuine browser
+resize follows only if the terminal answers the re-query;
+with a non-answering terminal the size stays at the initial
+printed size for the session, and `--size` is the manual
+control.
 `termshare-client --size COLSxROWS` (or
 `TERMSHARE_SIZE=COLSxROWS`) overrides both for the `RESIZE`
 sent to the host and the client's rendering dimensions.

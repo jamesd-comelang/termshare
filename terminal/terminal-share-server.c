@@ -110,6 +110,11 @@ struct _TerminalShareServer
   gboolean remote_grid_valid;
   glong remote_grid_cols;
   glong remote_grid_rows;
+  /* Last client size from RESIZE, so the target can be
+   * recomputed if attach_max is raised late (maximized
+   * geometry landing after attach recorded pre_attach). */
+  glong remote_client_cols;
+  glong remote_client_rows;
   gulong window_state_handler;
   gulong window_allocate_handler;
 
@@ -760,6 +765,49 @@ share_server_apply_remote_grid_size (TerminalShareServer *server,
   share_server_schedule_snapshot (server);
 }
 
+/* A maximized/fullscreen window whose grid has grown past the
+ * recorded ceiling (geometry was still in flight at attach, so
+ * pre_attach was recorded small) must not stay capped small:
+ * the maximized grid is the real host maximum.  Checked on
+ * RESIZE and on every allocation/state event, since the
+ * maximized geometry may land after the RESIZE that computed
+ * the target; a raised ceiling recomputes the target from the
+ * last client size.  Never after a local resize: then the
+ * host user's size is the ceiling. */
+static void
+share_server_raise_attach_max_if_maximized (TerminalShareServer *server,
+                                            gboolean reapply)
+{
+  glong cur_cols, cur_rows, grid_cols, grid_rows;
+
+  if (server->attached_window == NULL
+      || server->attached_screen == NULL
+      || server->local_resized
+      || !share_window_maximized_or_fullscreen (server->attached_window))
+    return;
+  terminal_screen_get_size (server->attached_screen,
+                            &cur_cols, &cur_rows);
+  if (cur_cols <= server->attach_max_cols
+      && cur_rows <= server->attach_max_rows)
+    return;
+  if (cur_cols > server->attach_max_cols)
+    server->attach_max_cols = cur_cols;
+  if (cur_rows > server->attach_max_rows)
+    server->attach_max_rows = cur_rows;
+  share_debug_log ("attach_max raised to %ldx%ld (maximized grid)",
+                   server->attach_max_cols, server->attach_max_rows);
+  if (!reapply || server->remote_client_cols < 1
+      || server->remote_client_rows <= TERMSHARE_CHROME_ROWS)
+    return;
+  grid_cols = MIN (server->attach_max_cols, server->remote_client_cols);
+  grid_rows = MIN (server->attach_max_rows,
+                   server->remote_client_rows - TERMSHARE_CHROME_ROWS);
+  if (!server->remote_grid_valid
+      || grid_cols != server->remote_grid_cols
+      || grid_rows != server->remote_grid_rows)
+    share_server_apply_remote_grid_size (server, grid_cols, grid_rows);
+}
+
 static gboolean
 share_window_state_cb (GtkWidget *widget,
                        GdkEventWindowState *event,
@@ -776,6 +824,7 @@ share_window_state_cb (GtkWidget *widget,
                    server->attached_window != NULL
                      && share_window_maximized_or_fullscreen (
                           server->attached_window));
+  share_server_raise_attach_max_if_maximized (server, TRUE);
   if (server->attached_window == NULL
       || server->attached_screen == NULL
       || !server->remote_grid_valid
@@ -799,10 +848,12 @@ share_window_allocate_cb (GtkWidget *widget,
 {
   (void) widget;
   (void) allocation;
-  /* Allocation landed (e.g. unmaximize geometry): if the grid is
-   * still not at the remote target, re-apply set_size now that
-   * the WM geometry is in, instead of leaving the host at the
-   * intermediate size. */
+  /* Allocation landed: maximized geometry may have raised the
+   * real host maximum past a small recorded ceiling; then, if
+   * the grid is still not at the remote target, re-apply
+   * set_size now that the WM geometry is in, instead of
+   * leaving the host at the intermediate size. */
+  share_server_raise_attach_max_if_maximized (user_data, TRUE);
   share_server_retry_remote_grid_size (user_data);
 }
 
@@ -991,6 +1042,8 @@ share_attached_window_destroy_cb (GtkWidget *window,
   server->restore_fullscreen = FALSE;
   server->pending_remote_resize = FALSE;
   server->remote_grid_valid = FALSE;
+  server->remote_client_cols = 0;
+  server->remote_client_rows = 0;
   share_server_client_close (server);
 }
 
@@ -1106,6 +1159,8 @@ share_server_detach_session (TerminalShareServer *server,
   server->restore_maximized = FALSE;
   server->restore_fullscreen = FALSE;
   server->remote_grid_valid = FALSE;
+  server->remote_client_cols = 0;
+  server->remote_client_rows = 0;
 
   terminal_screen_share_snapshot_free (server->last_lines,
                                        server->last_rows);
@@ -1261,6 +1316,8 @@ share_server_client_frame_cb (const guint8 *data,
       server->restore_maximized = FALSE;
       server->restore_fullscreen = FALSE;
       server->remote_grid_valid = FALSE;
+  server->remote_client_cols = 0;
+  server->remote_client_rows = 0;
       server->window_state_handler =
           g_signal_connect (window, "window-state-event",
                             G_CALLBACK (share_window_state_cb),
@@ -1292,23 +1349,10 @@ share_server_client_frame_cb (const guint8 *data,
             }
           else
             {
-              /* A maximized/fullscreen window whose grid has
-               * grown past the recorded ceiling (geometry was
-               * still in flight at attach, so pre_attach was
-               * recorded small) must not stay capped small:
-               * the maximized grid is the real host maximum. */
-              if (server->attached_window != NULL
-                  && share_window_maximized_or_fullscreen (
-                       server->attached_window))
-                {
-                  glong cur_cols, cur_rows;
-                  terminal_screen_get_size (server->attached_screen,
-                                            &cur_cols, &cur_rows);
-                  if (cur_cols > server->attach_max_cols)
-                    server->attach_max_cols = cur_cols;
-                  if (cur_rows > server->attach_max_rows)
-                    server->attach_max_rows = cur_rows;
-                }
+              server->remote_client_cols = client_cols;
+              server->remote_client_rows = client_rows;
+              share_server_raise_attach_max_if_maximized (server,
+                                                          FALSE);
               grid_cols = MIN (server->attach_max_cols, client_cols);
               grid_rows = MIN (server->attach_max_rows,
                                client_rows - TERMSHARE_CHROME_ROWS);

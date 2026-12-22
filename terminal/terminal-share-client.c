@@ -152,21 +152,27 @@ typedef struct
    * cells may wrap/clip in that console; user's choice. */
   glong override_cols;
   glong override_rows;
-  /* Size sources, in precedence order: override (above), then
-   * the terminal's own answer to a CSI 18t query made before
-   * attach (visual truth when the pty size lies), then the
-   * ioctl pty size.  Once the terminal has answered, its
-   * answer is authoritative for the session: ioctl changes
-   * never override it (webssh pty flips 209x45 -> 80x23
-   * during attach, live 2026-12-22, and the flip must not
-   * shrink the host).  SIGWINCH re-queries the terminal and
-   * only a fresh answer updates the size.  ioctl_cols/rows
+  /* Size sources, in precedence order before attach: override
+   * (above), then the terminal's own answer to a CSI 18t query
+   * (visual truth when the pty size lies), then the ioctl pty
+   * size.  Whatever wins is frozen as the session size and
+   * printed before attach; that printed size is what RESIZE
+   * sends, sticky against later ioctl flips (webssh pty flips
+   * 209x45 -> 80x23 during attach, live 2026-12-22, whether
+   * 209x45 came from the terminal's answer or from ioctl
+   * alone, and the flip must not shrink the host).  SIGWINCH
+   * re-queries the terminal and only a fresh answer updates
+   * the session size; no answer keeps it.  ioctl_cols/rows
    * is the pty size seen at query time, for the pre-attach
-   * print. */
+   * print; session_source names where the frozen size came
+   * from ("override" / "terminal" / "pty"). */
   glong queried_cols;
   glong queried_rows;
   glong ioctl_cols;
   glong ioctl_rows;
+  glong session_cols;
+  glong session_rows;
+  const gchar *session_source;
   /* A SIGWINCH re-query (CSI 18t) is outstanding: strip the
    * CSI 8;rows;cols t answer from stdin instead of forwarding
    * it as INPUT.  query_timeout_id bounds the wait; on expiry
@@ -234,12 +240,19 @@ client_get_size (Client *c)
       c->client_rows = c->override_rows;
       return TRUE;
     }
+  if (c->session_cols > 0 && c->session_rows > 0)
+    {
+      /* Frozen before attach and printed to the user: this is
+       * the session size.  An ioctl change (webssh flips the
+       * pty to 80x23 during attach) must not override it,
+       * whatever source it came from; SIGWINCH re-queries the
+       * terminal and only a fresh answer updates this. */
+      c->client_cols = c->session_cols;
+      c->client_rows = c->session_rows;
+      return TRUE;
+    }
   if (c->queried_cols > 0 && c->queried_rows > 0)
     {
-      /* The terminal answered: authoritative for the session.
-       * An ioctl change (webssh flips the pty to 80x23 during
-       * attach) must not override it; SIGWINCH re-queries and
-       * only a fresh answer updates this. */
       c->client_cols = c->queried_cols;
       c->client_rows = c->queried_rows;
       return TRUE;
@@ -344,36 +357,44 @@ client_query_terminal_size (Client *c)
     }
 }
 
+/* Freeze the size determined before attach as the session
+ * size.  From here on RESIZE sends exactly this size (until a
+ * SIGWINCH re-query gets a fresh terminal answer), however
+ * the pty size flips afterwards. */
+static gboolean
+client_freeze_session_size (Client *c)
+{
+  if (!client_get_size (c))
+    return FALSE;
+  c->session_cols = c->client_cols;
+  c->session_rows = c->client_rows;
+  c->session_source =
+      (c->override_cols > 0 && c->override_rows > 0) ? "override"
+      : (c->queried_cols > 0 && c->queried_rows > 0) ? "terminal"
+      : "pty";
+  return TRUE;
+}
+
 /* Tell the user, before attach, what size will be sent as
- * RESIZE and where it came from. */
+ * RESIZE and where it came from.  The source is always named,
+ * even when sources agree, so a repro log is diagnosable. */
 static void
 client_print_local_size (Client *c)
 {
   client_get_size (c);
-  if (c->override_cols > 0 && c->override_rows > 0)
-    {
-      g_print ("Local console: %ldx%ld (override --size)",
-               c->override_cols, c->override_rows);
-      if (c->ioctl_cols > 0)
-        g_print (", pty reports %ldx%ld",
-                 c->ioctl_cols, c->ioctl_rows);
-      if (c->queried_cols > 0)
-        g_print (", terminal reports %ldx%ld",
-                 c->queried_cols, c->queried_rows);
-      g_print (" -- using %ldx%ld\n",
-               c->client_cols, c->client_rows);
-    }
-  else if (c->queried_cols > 0 && c->queried_rows > 0
-           && (c->queried_cols != c->ioctl_cols
-               || c->queried_rows != c->ioctl_rows))
-    g_print ("Local console: pty reports %ldx%ld, terminal "
-             "reports %ldx%ld -- using %ldx%ld\n",
-             c->ioctl_cols, c->ioctl_rows,
-             c->queried_cols, c->queried_rows,
-             c->client_cols, c->client_rows);
+  g_print ("Local console: %ldx%ld (%s)",
+           c->client_cols, c->client_rows,
+           c->session_source != NULL ? c->session_source : "pty");
+  if (c->ioctl_cols > 0)
+    g_print (", pty reports %ldx%ld",
+             c->ioctl_cols, c->ioctl_rows);
+  if (c->queried_cols > 0 && c->queried_rows > 0)
+    g_print (", terminal reports %ldx%ld",
+             c->queried_cols, c->queried_rows);
   else
-    g_print ("Local console: %ldx%ld\n",
-             c->client_cols, c->client_rows);
+    g_print (", terminal did not answer");
+  g_print (" -- using %ldx%ld\n",
+           c->client_cols, c->client_rows);
   fflush (stdout);
 }
 
@@ -1909,9 +1930,10 @@ client_send_resize (Client *c)
   if (c->writer == NULL || !client_get_size (c))
     return;
   if (g_getenv ("TERMSHARE_DEBUG") != NULL)
-    g_printerr ("termshare-client: RESIZE %ldx%ld%s\n",
+    g_printerr ("termshare-client: RESIZE %ldx%ld (%s)\n",
                 c->client_cols, c->client_rows,
-                c->override_cols > 0 ? " (override)" : "");
+                c->session_source != NULL ? c->session_source
+                                           : "pty");
   text = g_strdup_printf ("RESIZE %ld %ld\n", c->client_cols,
                           c->client_rows);
   terminal_share_frame_writer_queue_text (c->writer, text);
@@ -2804,6 +2826,9 @@ client_stdin_cb (GIOChannel *source, GIOCondition condition,
                 {
                   c->queried_cols = cols;
                   c->queried_rows = rows;
+                  c->session_cols = cols;
+                  c->session_rows = rows;
+                  c->session_source = "terminal";
                 }
               answered = TRUE;
               i += consumed;
@@ -2869,13 +2894,14 @@ client_sigwinch_cb (gpointer user_data)
 {
   Client *c = user_data;
   if (c->attached && c->override_cols <= 0
-      && c->queried_cols > 0 && c->queried_rows > 0)
+      && c->session_cols > 0 && c->session_rows > 0)
     {
-      /* The terminal answered before attach, so its answer --
-       * not the ioctl size, which webssh flips to 80x23 --
-       * is authoritative.  Re-query it; the answer (stripped
-       * in client_stdin_cb) updates the size, the timeout
-       * keeps the last answer.  RESIZE/render happen then. */
+      /* The frozen session size -- not the ioctl size, which
+       * webssh flips to 80x23 -- is authoritative, whatever
+       * source it came from.  Re-query the terminal; a fresh
+       * answer (stripped in client_stdin_cb) updates the
+       * session size, the timeout keeps it.  RESIZE/render
+       * happen then. */
       if (!c->query_awaiting)
         {
           c->query_awaiting = TRUE;
@@ -2988,7 +3014,7 @@ main (int argc, char **argv)
        * ask the terminal itself (CSI 18t) in case the pty size
        * lies, then print what RESIZE will send. */
       client_query_terminal_size (&c);
-      if (!client_get_size (&c))
+      if (!client_freeze_session_size (&c))
         {
           g_printerr ("termshare-client: cannot determine "
                       "terminal size\n");
