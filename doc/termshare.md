@@ -131,7 +131,12 @@ prints its local console size and asks the terminal itself
 the terminal's answer differs from the pty size, the answer
 wins and both sizes are printed.  No answer within ~150 ms
 falls back to the pty size silently, and keystrokes typed
-during the query are replayed after attach.
+during the query are replayed after attach.  Once the terminal
+has answered, its answer is authoritative for the session:
+pty size changes never override it (the web console flips its
+pty to 80x23 during attach), and SIGWINCH re-queries the
+terminal, updating the size only from a fresh answer (the
+answer is stripped from input, never forwarded).
 `termshare-client --size COLSxROWS` (or
 `TERMSHARE_SIZE=COLSxROWS`) overrides both for the `RESIZE`
 sent to the host and the client's rendering dimensions.

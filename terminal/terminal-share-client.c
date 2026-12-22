@@ -155,13 +155,24 @@ typedef struct
   /* Size sources, in precedence order: override (above), then
    * the terminal's own answer to a CSI 18t query made before
    * attach (visual truth when the pty size lies), then the
-   * ioctl pty size.  ioctl_cols/rows is the pty size seen at
-   * query time, so a later SIGWINCH that leaves it unchanged
-   * keeps the queried size, while a real pty resize wins. */
+   * ioctl pty size.  Once the terminal has answered, its
+   * answer is authoritative for the session: ioctl changes
+   * never override it (webssh pty flips 209x45 -> 80x23
+   * during attach, live 2026-12-22, and the flip must not
+   * shrink the host).  SIGWINCH re-queries the terminal and
+   * only a fresh answer updates the size.  ioctl_cols/rows
+   * is the pty size seen at query time, for the pre-attach
+   * print. */
   glong queried_cols;
   glong queried_rows;
   glong ioctl_cols;
   glong ioctl_rows;
+  /* A SIGWINCH re-query (CSI 18t) is outstanding: strip the
+   * CSI 8;rows;cols t answer from stdin instead of forwarding
+   * it as INPUT.  query_timeout_id bounds the wait; on expiry
+   * the last queried size is kept. */
+  gboolean query_awaiting;
+  guint query_timeout_id;
   /* Non-response bytes typed during the size query, replayed
    * as input right after attach so no keystroke is eaten. */
   gchar query_pending[256];
@@ -223,28 +234,18 @@ client_get_size (Client *c)
       c->client_rows = c->override_rows;
       return TRUE;
     }
-  if (!client_ioctl_size (&cols, &rows))
+  if (c->queried_cols > 0 && c->queried_rows > 0)
     {
-      if (c->queried_cols > 0 && c->queried_rows > 0)
-        {
-          c->client_cols = c->queried_cols;
-          c->client_rows = c->queried_rows;
-          return TRUE;
-        }
-      return FALSE;
-    }
-  if (c->queried_cols > 0 && c->queried_rows > 0
-      && cols == c->ioctl_cols && rows == c->ioctl_rows)
-    {
-      /* Pty size unchanged since the query: it was lying then
-       * and still is, keep the terminal's own answer.  A real
-       * pty resize (SIGWINCH with a new ioctl size) falls
-       * through and wins. */
+      /* The terminal answered: authoritative for the session.
+       * An ioctl change (webssh flips the pty to 80x23 during
+       * attach) must not override it; SIGWINCH re-queries and
+       * only a fresh answer updates this. */
       c->client_cols = c->queried_cols;
       c->client_rows = c->queried_rows;
       return TRUE;
     }
-  c->queried_cols = c->queried_rows = 0;
+  if (!client_ioctl_size (&cols, &rows))
+    return FALSE;
   c->client_cols = cols;
   c->client_rows = rows;
   return TRUE;
@@ -2452,40 +2453,14 @@ client_jump_nav_key (const gchar *input, gsize i, gsize seq,
     }
 }
 
+/* Process one chunk of stdin bytes: detach leader, jump/menu
+ * modes, forwarding.  Split escape sequences are held in
+ * c->pending.  Returns FALSE when the client is quitting. */
 static gboolean
-client_stdin_cb (GIOChannel *source, GIOCondition condition,
-                 gpointer user_data)
+client_process_input (Client *c, const gchar *input, gsize total)
 {
-  Client *c = user_data;
-  gchar buf[4096];
-  /* Combined input: any escape-sequence bytes held over from the
-   * previous read, then this read. */
-  gchar input[4096 + 128];
-  gsize total = 0;
   gsize i = 0;
-  GString *forward;
-  ssize_t n;
-  (void) source;
-  if ((condition & (G_IO_HUP | G_IO_ERR)) != 0)
-    {
-      client_quit (c, NULL, 0);
-      return FALSE;
-    }
-  n = read (STDIN_FILENO, buf, sizeof (buf));
-  if (n <= 0)
-    {
-      client_quit (c, NULL, 0);
-      return FALSE;
-    }
-  if (c->pending_len > 0)
-    {
-      memcpy (input, c->pending, c->pending_len);
-      total = c->pending_len;
-      c->pending_len = 0;
-    }
-  memcpy (input + total, buf, (gsize) n);
-  total += (gsize) n;
-  forward = g_string_new ("");
+  GString *forward = g_string_new ("");
 
   while (i < total)
     {
@@ -2698,24 +2673,220 @@ client_stdin_cb (GIOChannel *source, GIOCondition condition,
   return TRUE;
 }
 
+/* Re-render at the current client size even if the host grid
+ * did not change (e.g. the remote grew: the window stays
+ * top-left and the extra space must be cleared of stale rows).
+ * In menu mode the overlay is redrawn at the new size; the
+ * SYNC that usually follows a resize exits menu mode. */
+static void
+client_resize_render (Client *c)
+{
+  if (!c->attached)
+    return;
+  client_write ("\e[2J", 4);
+  if (c->menu_mode && c->menu_roots != NULL)
+    client_menu_render (c);
+  else
+    client_render_full (c);
+}
+
+/* Match a CSI 8;rows;cols t size-query answer at input[i].
+ * Returns 1 (consumed/rows/cols set) on a complete exact
+ * answer, -1 if input[i..total) is a prefix of one (split
+ * across reads: hold it), 0 otherwise.  Only the exact answer
+ * shape matches, so user escape sequences are never eaten. */
+static gint
+client_size_answer_match (const gchar *input, gsize i, gsize total,
+                          gsize *consumed, glong *rows, glong *cols)
+{
+  static const gchar head[] = "\e[8;";
+  gsize j = i;
+  gint part;
+
+  for (part = 0; part < 4; part++)
+    {
+      if (j >= total)
+        return -1;
+      if (input[j] != head[part])
+        return 0;
+      j++;
+    }
+  *rows = 0;
+  if (j >= total)
+    return -1;
+  if (!g_ascii_isdigit (input[j]))
+    return 0;
+  while (j < total && g_ascii_isdigit (input[j]))
+    {
+      *rows = *rows * 10 + (input[j] - '0');
+      if (*rows > 100000)
+        return 0;
+      j++;
+    }
+  if (j >= total)
+    return -1;
+  if (input[j] != ';')
+    return 0;
+  j++;
+  *cols = 0;
+  if (j >= total)
+    return -1;
+  if (!g_ascii_isdigit (input[j]))
+    return 0;
+  while (j < total && g_ascii_isdigit (input[j]))
+    {
+      *cols = *cols * 10 + (input[j] - '0');
+      if (*cols > 100000)
+        return 0;
+      j++;
+    }
+  if (j >= total)
+    return -1;
+  if (input[j] != 't')
+    return 0;
+  *consumed = j - i + 1;
+  return 1;
+}
+
+static gboolean
+client_stdin_cb (GIOChannel *source, GIOCondition condition,
+                 gpointer user_data)
+{
+  Client *c = user_data;
+  gchar buf[4096];
+  /* Combined input: any bytes held over from the previous
+   * read, then this read. */
+  gchar input[4096 + 128];
+  gsize total = 0;
+  ssize_t n;
+  (void) source;
+  if ((condition & (G_IO_HUP | G_IO_ERR)) != 0)
+    {
+      client_quit (c, NULL, 0);
+      return FALSE;
+    }
+  n = read (STDIN_FILENO, buf, sizeof (buf));
+  if (n <= 0)
+    {
+      client_quit (c, NULL, 0);
+      return FALSE;
+    }
+  if (c->pending_len > 0)
+    {
+      memcpy (input, c->pending, c->pending_len);
+      total = c->pending_len;
+      c->pending_len = 0;
+    }
+  memcpy (input + total, buf, (gsize) n);
+  total += (gsize) n;
+
+  if (c->query_awaiting)
+    {
+      /* A SIGWINCH re-query is outstanding: strip its exact
+       * CSI 8;rows;cols t answer wherever it sits, hold a
+       * split answer prefix at the end for the next read, and
+       * process every other byte as normal input. */
+      gchar cleaned[4096 + 128];
+      gsize cleaned_len = 0;
+      gsize i = 0;
+      gboolean answered = FALSE;
+      while (i < total)
+        {
+          gsize consumed = 0;
+          glong rows = 0, cols = 0;
+          gint match = input[i] == '\e'
+            ? client_size_answer_match (input, i, total,
+                                        &consumed, &rows, &cols)
+            : 0;
+          if (match > 0)
+            {
+              if (cols >= 1 && rows > TERMSHARE_CHROME_ROWS)
+                {
+                  c->queried_cols = cols;
+                  c->queried_rows = rows;
+                }
+              answered = TRUE;
+              i += consumed;
+              continue;
+            }
+          if (match < 0 && total - i < sizeof (c->pending))
+            {
+              /* Possible split answer: hold the tail.  The
+               * query timeout flushes it as input if no answer
+               * completes it. */
+              memcpy (c->pending, input + i, total - i);
+              c->pending_len = total - i;
+              break;
+            }
+          cleaned[cleaned_len++] = input[i++];
+        }
+      if (answered)
+        {
+          c->query_awaiting = FALSE;
+          if (c->query_timeout_id != 0)
+            {
+              g_source_remove (c->query_timeout_id);
+              c->query_timeout_id = 0;
+            }
+        }
+      if (!client_process_input (c, cleaned, cleaned_len))
+        return FALSE;
+      if (answered)
+        {
+          client_send_resize (c);
+          client_resize_render (c);
+        }
+      return TRUE;
+    }
+  return client_process_input (c, input, total);
+}
+
+/* SIGWINCH re-query went unanswered: keep the last queried
+ * size, flush any held split-answer prefix as input, and
+ * re-send RESIZE/render as a plain SIGWINCH would. */
+static gboolean
+client_query_timeout_cb (gpointer user_data)
+{
+  Client *c = user_data;
+  c->query_timeout_id = 0;
+  c->query_awaiting = FALSE;
+  if (c->pending_len > 0)
+    {
+      gchar held[128];
+      gsize held_len = c->pending_len;
+      memcpy (held, c->pending, held_len);
+      c->pending_len = 0;
+      if (!client_process_input (c, held, held_len))
+        return FALSE;
+    }
+  client_send_resize (c);
+  client_resize_render (c);
+  return FALSE;
+}
+
 static gboolean
 client_sigwinch_cb (gpointer user_data)
 {
   Client *c = user_data;
-  client_send_resize (c);
-  /* Re-render at the new client size even if the host grid did not
-   * change (e.g. the remote grew: the window stays top-left and the
-   * extra space must be cleared of stale rows). In menu mode the
-   * overlay is redrawn at the new size; the SYNC that usually
-   * follows a resize exits menu mode. */
-  if (c->attached)
+  if (c->attached && c->override_cols <= 0
+      && c->queried_cols > 0 && c->queried_rows > 0)
     {
-      client_write ("\e[2J", 4);
-      if (c->menu_mode && c->menu_roots != NULL)
-        client_menu_render (c);
-      else
-        client_render_full (c);
+      /* The terminal answered before attach, so its answer --
+       * not the ioctl size, which webssh flips to 80x23 --
+       * is authoritative.  Re-query it; the answer (stripped
+       * in client_stdin_cb) updates the size, the timeout
+       * keeps the last answer.  RESIZE/render happen then. */
+      if (!c->query_awaiting)
+        {
+          c->query_awaiting = TRUE;
+          client_write ("\e[18t", 5);
+          c->query_timeout_id =
+              g_timeout_add (200, client_query_timeout_cb, c);
+        }
+      return TRUE;
     }
+  client_send_resize (c);
+  client_resize_render (c);
   return TRUE;
 }
 

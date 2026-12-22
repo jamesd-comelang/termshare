@@ -1292,6 +1292,23 @@ share_server_client_frame_cb (const guint8 *data,
             }
           else
             {
+              /* A maximized/fullscreen window whose grid has
+               * grown past the recorded ceiling (geometry was
+               * still in flight at attach, so pre_attach was
+               * recorded small) must not stay capped small:
+               * the maximized grid is the real host maximum. */
+              if (server->attached_window != NULL
+                  && share_window_maximized_or_fullscreen (
+                       server->attached_window))
+                {
+                  glong cur_cols, cur_rows;
+                  terminal_screen_get_size (server->attached_screen,
+                                            &cur_cols, &cur_rows);
+                  if (cur_cols > server->attach_max_cols)
+                    server->attach_max_cols = cur_cols;
+                  if (cur_rows > server->attach_max_rows)
+                    server->attach_max_rows = cur_rows;
+                }
               grid_cols = MIN (server->attach_max_cols, client_cols);
               grid_rows = MIN (server->attach_max_rows,
                                client_rows - TERMSHARE_CHROME_ROWS);
