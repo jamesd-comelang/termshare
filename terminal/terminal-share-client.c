@@ -1942,7 +1942,7 @@ client_send_resize (Client *c)
 }
 
 
-/* Host grid size from a WINDOW line's optional trailing
+/* Host maximum capacity from a WINDOW line's optional trailing
  * "<cols>x<rows>" field.  FALSE for an old server. */
 static gboolean
 client_parse_window_host_size (const gchar *line,
@@ -1958,20 +1958,21 @@ client_parse_window_host_size (const gchar *line,
   return ok;
 }
 
-/* "host 190x49, grid will be 190x42" for a local console of
- * session_cols x session_rows: grid cols cap at the host,
- * grid rows cap at local rows minus the 3 chrome rows. */
+/* "host max 190x49, grid will be 190x42" for a local console
+ * of session_cols x session_rows: grid cols cap at the host
+ * maximum capacity (a small host window can grow to it), grid
+ * rows cap at local rows minus the 3 chrome rows. */
 static void
 client_print_grid_math (Client *c, glong host_cols, glong host_rows)
 {
   if (c->session_cols > 0 && c->session_rows > TERMSHARE_CHROME_ROWS)
-    g_print (" [host %ldx%ld, grid will be %ldx%ld]",
+    g_print (" [host max %ldx%ld, grid will be %ldx%ld]",
              host_cols, host_rows,
              MIN (host_cols, c->session_cols),
              MIN (host_rows,
                   c->session_rows - TERMSHARE_CHROME_ROWS));
   else
-    g_print (" [host %ldx%ld]", host_cols, host_rows);
+    g_print (" [host max %ldx%ld]", host_cols, host_rows);
 }
 
 /* Print one line per window: "<label>  <tab1>* | <tab2> | ...".
@@ -2112,7 +2113,7 @@ client_pick_and_attach (Client *c, gchar **lines, gsize n_lines)
                 && client_parse_window_host_size (lines[i], &host_cols,
                                                   &host_rows))
               {
-                g_print ("Host: %ldx%ld; grid will be %ldx%ld\n",
+                g_print ("Host max: %ldx%ld; grid will be %ldx%ld\n",
                          host_cols, host_rows,
                          MIN (host_cols, c->session_cols),
                          MIN (host_rows,

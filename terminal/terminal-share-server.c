@@ -70,8 +70,10 @@ struct _TerminalShareServer
   guint remote_retry_timeout_id;
 
   /* Size bookkeeping for the attached session (see doc/termshare.md):
-   * attach_max is the ceiling the remote may never exceed, raised
-   * only by a local resize; pre_attach is restored on disconnect
+   * attach_max is the ceiling the remote may never exceed: host
+   * maximum capacity (work area at current char geometry, at
+   * least the current grid), moved only by a local resize;
+   * pre_attach is restored on disconnect
    * unless the host user resized locally in the meantime. */
   /* pending_remote_resize: a server-initiated resize sequence has
    * not settled at remote_grid yet.  Intermediate geometry steps
@@ -594,6 +596,75 @@ share_window_maximized_or_fullscreen (TerminalWindow *window)
          && (gdk_window_get_state (gdk_window)
              & (GDK_WINDOW_STATE_MAXIMIZED
                 | GDK_WINDOW_STATE_FULLSCREEN)) != 0;
+}
+
+/* Host maximum capacity for a window: max(current grid, grid
+ * the monitor work area holds at current char geometry).
+ * Chrome per dimension is window_px - char_px*cur_cells
+ * (menubar, tab bar, padding, decorations as currently
+ * realised).  Falls back to the current grid when the window
+ * is not realised or no monitor/work area is available. */
+static void
+share_window_capacity (TerminalWindow *window,
+                       TerminalScreen *screen,
+                       glong *cap_cols, glong *cap_rows,
+                       const gchar *reason)
+{
+  glong cur_cols = 0, cur_rows = 0;
+  glong char_width = 0, char_height = 0;
+  gint win_w = 0, win_h = 0;
+  gint chrome_w = 0, chrome_h = 0;
+  GdkDisplay *display;
+  GdkMonitor *monitor = NULL;
+  GdkRectangle work = { 0, 0, 0, 0 };
+  gboolean have_work = FALSE;
+
+  terminal_screen_get_size (screen, &cur_cols, &cur_rows);
+  *cap_cols = cur_cols;
+  *cap_rows = cur_rows;
+  if (!gtk_widget_get_realized (GTK_WIDGET (window))
+      || !gtk_widget_get_realized (GTK_WIDGET (screen)))
+    {
+      share_debug_log ("capacity %s: not realised, ceiling = "
+                       "current %ldx%ld", reason, cur_cols, cur_rows);
+      return;
+    }
+  terminal_screen_get_geometry (screen, &char_width, &char_height,
+                                NULL, NULL);
+  gtk_window_get_size (GTK_WINDOW (window), &win_w, &win_h);
+  chrome_w = win_w - (gint) (char_width * cur_cols);
+  chrome_h = win_h - (gint) (char_height * cur_rows);
+  if (chrome_w < 0)
+    chrome_w = 0;
+  if (chrome_h < 0)
+    chrome_h = 0;
+  display = gtk_widget_get_display (GTK_WIDGET (window));
+  if (display != NULL)
+    {
+      monitor = gdk_display_get_monitor_at_window (
+          display, gtk_widget_get_window (GTK_WIDGET (window)));
+      if (monitor == NULL)
+        monitor = gdk_display_get_primary_monitor (display);
+    }
+  if (monitor != NULL)
+    {
+      gdk_monitor_get_workarea (monitor, &work);
+      have_work = work.width > 0 && work.height > 0;
+    }
+  if (have_work)
+    {
+      *cap_cols = terminal_share_capacity_cells (
+          work.width, chrome_w, char_width, cur_cols);
+      *cap_rows = terminal_share_capacity_cells (
+          work.height, chrome_h, char_height, cur_rows);
+    }
+  share_debug_log ("capacity %s: cur %ldx%ld char %ldx%ld "
+                   "win_px %dx%d chrome_px %dx%d workarea "
+                   "%d,%d %dx%d have_work=%d ceiling %ldx%ld",
+                   reason, cur_cols, cur_rows, char_width,
+                   char_height, win_w, win_h, chrome_w, chrome_h,
+                   work.x, work.y, work.width, work.height,
+                   have_work, *cap_cols, *cap_rows);
 }
 
 static void
@@ -1429,11 +1500,36 @@ share_server_detach_session (TerminalShareServer *server,
       else if (cols != server->pre_attach_cols
                || rows != server->pre_attach_rows)
         {
-          share_debug_log ("restore: set_size %ldx%ld",
+          /* set_size alone does not move the window: a small
+           * launcher window grown for the remote must shrink
+           * back to its original size, so issue the explicit
+           * incremental window resize too. */
+          glong char_width = 0, char_height = 0;
+          gint win_w = 0, win_h = 0, est_w, est_h;
+          terminal_screen_get_geometry (screen, &char_width,
+                                        &char_height, NULL, NULL);
+          if (window != NULL)
+            gtk_window_get_size (GTK_WINDOW (window),
+                                 &win_w, &win_h);
+          est_w = terminal_share_target_pixel_size (
+              win_w, char_width, cols, server->pre_attach_cols);
+          est_h = terminal_share_target_pixel_size (
+              win_h, char_height, rows, server->pre_attach_rows);
+          share_debug_log ("restore: set_size %ldx%ld cur "
+                           "%ldx%ld win_px %dx%d resize_px %dx%d",
                            server->pre_attach_cols,
-                           server->pre_attach_rows);
+                           server->pre_attach_rows, cols, rows,
+                           win_w, win_h, est_w, est_h);
+          if (window != NULL
+              && gtk_widget_get_realized (GTK_WIDGET (window)))
+            terminal_screen_set_window_geometry_hints (
+                screen, GTK_WINDOW (window));
           terminal_screen_set_size (screen, server->pre_attach_cols,
                                     server->pre_attach_rows);
+          if (window != NULL
+              && gtk_widget_get_realized (GTK_WIDGET (window))
+              && win_w > 0 && win_h > 0)
+            gtk_window_resize (GTK_WINDOW (window), est_w, est_h);
         }
     }
   else
@@ -1519,16 +1615,20 @@ share_server_client_frame_cb (const guint8 *data,
           id = share_server_register_window (server, window);
           win_title = sanitize_title (gtk_window_get_title (win));
           clean = win_title;
-          /* Host grid size as an optional trailing field, so
-           * the client picker can show the resulting grid math
-           * before attach (local 209x45 capped by host 190x49
-           * is a 190x42 grid, not "using 209x45").  Old clients
-           * split on tabs and ignore fields past the title. */
+          /* Host maximum capacity as an optional trailing
+           * field, so the client picker can show the resulting
+           * grid math before attach (local 209x45 capped by
+           * host max 190x49 is a 190x42 grid, not "using
+           * 209x45"; a small 80x23 launcher window reports the
+           * screen capacity it can grow to, not 80x23).  Old
+           * clients split on tabs and ignore fields past the
+           * title. */
           {
             TerminalScreen *active = terminal_window_get_active (window);
             glong host_cols = 0, host_rows = 0;
             if (active != NULL)
-              terminal_screen_get_size (active, &host_cols, &host_rows);
+              share_window_capacity (window, active, &host_cols,
+                                     &host_rows, "list");
             if (host_cols > 0 && host_rows > 0)
               g_string_append_printf (s, "WINDOW %u\t%s\t%ldx%ld\n",
                                       id, clean, host_cols, host_rows);
@@ -1608,8 +1708,13 @@ share_server_client_frame_cb (const guint8 *data,
       share_server_connect_screen (server, screen);
       terminal_screen_get_size (screen, &server->pre_attach_cols,
                                 &server->pre_attach_rows);
-      server->attach_max_cols = server->pre_attach_cols;
-      server->attach_max_rows = server->pre_attach_rows;
+      /* Ceiling is host capacity, not the current window: a
+       * small launcher window may grow to the remote size
+       * bounded by the screen; pre_attach (restored on
+       * detach) stays the original small size. */
+      share_window_capacity (window, screen,
+                             &server->attach_max_cols,
+                             &server->attach_max_rows, "attach");
       server->local_resized = FALSE;
       server->pending_remote_resize = FALSE;
       server->unmaximized_for_remote = FALSE;
@@ -1651,6 +1756,23 @@ share_server_client_frame_cb (const guint8 *data,
             {
               server->remote_client_cols = client_cols;
               server->remote_client_rows = client_rows;
+              if (!server->local_resized
+                  && server->attached_window != NULL)
+                {
+                  /* Recompute capacity at RESIZE (window may
+                   * have moved monitors); never lower a
+                   * ceiling already raised, and never raise
+                   * past a local resize, which owns the size. */
+                  glong cap_cols, cap_rows;
+                  share_window_capacity (
+                      server->attached_window,
+                      server->attached_screen,
+                      &cap_cols, &cap_rows, "resize");
+                  if (cap_cols > server->attach_max_cols)
+                    server->attach_max_cols = cap_cols;
+                  if (cap_rows > server->attach_max_rows)
+                    server->attach_max_rows = cap_rows;
+                }
               share_server_raise_attach_max_if_maximized (server,
                                                           FALSE);
               grid_cols = MIN (server->attach_max_cols, client_cols);

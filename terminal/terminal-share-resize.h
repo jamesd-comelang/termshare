@@ -152,6 +152,32 @@ terminal_share_target_pixel_size (gint window_px,
   return px < 1 ? 1 : px;
 }
 
+/* Host capacity in cells along one dimension: how large a grid
+ * the monitor work area can hold at the current char geometry,
+ * chrome (menubar/tab bar/decorations/padding) included, never
+ * below the current grid.  The attach ceiling is this capacity,
+ * not the current window size: a host started from a desktop
+ * launcher is a small default 80x23 window, and capping the
+ * remote at that stuck the grid at 80x23 for a 209x45 remote
+ * (live 2026-12-22), while a maximized host worked.  "Host
+ * size" in the size rule is the host maximum capacity; attach
+ * may grow a small window up to the remote size bounded by the
+ * screen, detach restores the original small size.  A
+ * fullscreen grid past the work area keeps its size via the
+ * current-grid floor.  Invalid inputs fall back to current. */
+static inline glong
+terminal_share_capacity_cells (gint work_px,
+                               gint chrome_px,
+                               glong char_px,
+                               glong current_cells)
+{
+  glong capacity;
+  if (char_px <= 0 || work_px <= chrome_px || current_cells < 1)
+    return current_cells;
+  capacity = (work_px - chrome_px) / char_px;
+  return capacity > current_cells ? capacity : current_cells;
+}
+
 G_END_DECLS
 
 #endif /* TERMINAL_SHARE_RESIZE_H */

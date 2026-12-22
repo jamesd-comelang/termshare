@@ -1711,6 +1711,22 @@ main (int argc, char **argv)
     check (terminal_share_target_pixel_size (1000, 9, 80, 190)
                == 1990,
            "resize: incremental px 80 -> 190 cols");
+    /* Host capacity ceiling (live 2026-12-22: side-menu host
+     * 80x23 stuck at 80x23 for a 209x45 remote; maximized
+     * 190x49 host fine).  Work area 1920x1040, char 10x20,
+     * chrome 20x60: capacity 190x49 from a small window. */
+    check (terminal_share_capacity_cells (1920, 20, 10, 80) == 190,
+           "resize: capacity cols from small window");
+    check (terminal_share_capacity_cells (1040, 60, 20, 23) == 49,
+           "resize: capacity rows from small window");
+    check (terminal_share_capacity_cells (1920, 20, 10, 190) == 190,
+           "resize: capacity maximized unchanged");
+    check (terminal_share_capacity_cells (1040, 60, 20, 53) == 53,
+           "resize: fullscreen grid past work area kept");
+    check (terminal_share_capacity_cells (1920, 20, 0, 80) == 80,
+           "resize: capacity invalid char falls back");
+    check (terminal_share_capacity_cells (100, 200, 10, 80) == 80,
+           "resize: capacity chrome past work falls back");
   }
 
   printf ("COLOUR IMPL TEST RESULT: %s (%d failures, %d notes)\n",

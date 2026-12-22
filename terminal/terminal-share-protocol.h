@@ -61,8 +61,11 @@
  *
  * Server -> client:
  *   WELCOME 1\n
- *   LIST\nWINDOW <id>\t<title>[\t<host-cols>x<host-rows>]\nTAB <window-id>\t<tab-id>\t<active 0/1>\t<title>\nEND\n
- *     (host grid size is an optional trailing WINDOW field so
+ *   LIST\nWINDOW <id>\t<title>[\t<host-max-cols>x<host-max-rows>]\nTAB <window-id>\t<tab-id>\t<active 0/1>\t<title>\nEND\n
+ *     (host maximum capacity -- work area at current char
+ *     geometry, at least the current grid, so a small host
+ *     window reports what it can grow to -- is an optional
+ *     trailing WINDOW field so
  *     the client picker can show the resulting grid size before
  *     attach: min(host-cols, local-cols) x
  *     min(host-rows, local-rows - 3).  Old clients ignore it;

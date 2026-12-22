@@ -89,9 +89,14 @@ session stays attached.
 ## Size rule
 
 The client needs 3 chrome rows (menu, indicator, tab bar) above the
-grid. "Host maximum" is the host grid size when sharing is turned
-on, raised only by the host user resizing locally, never by the
-remote. On attach and on remote resize, per dimension:
+grid. "Host maximum" is the host's maximum capacity: the grid the
+monitor work area holds at the current char geometry (chrome
+included), at least the current host grid. It is not a small
+default window size -- a host started from a desktop launcher at
+80x23 can grow on attach up to the remote size bounded by the
+screen, and detach restores the original 80x23. A local resize
+after the remote resize settles moves the ceiling to the host
+user's size. On attach and on remote resize, per dimension:
 
 - remote smaller: the host grid shrinks to fit
   (`min(host_max_cols, remote_cols)`,
@@ -155,9 +160,9 @@ console size with its source (`override`, `terminal`, or
 terminal's answer wins over the pty size; no answer within
 ~150 ms falls back to the pty size, and keystrokes typed
 during the query are replayed after attach.  The server
-reports each window's host grid size in the session list, so
-the picker (and direct attach) shows the math before
-attaching, e.g. local console 209x45, host 190x49, grid will
+reports each window's host maximum capacity in the session list,
+so the picker (and direct attach) shows the math before
+attaching, e.g. local console 209x45, host max 190x49, grid will
 be 190x42 -- the local size alone is not the grid size.  Whatever size is
 determined and printed before attach is frozen as the session
 size and is what `RESIZE` sends, sticky against later pty
