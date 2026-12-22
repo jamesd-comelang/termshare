@@ -76,6 +76,24 @@ struct _TerminalShareServer
   glong pre_attach_cols;
   glong pre_attach_rows;
 
+  /* Maximized/fullscreen host window: the VTE resize-window
+   * handler ignores set_size while maximized/fullscreen
+   * (terminal_screen_vte_resize_window), so a remote smaller
+   * than the host could never shrink the grid and the client
+   * bottom-cropped the top lines (vim top lines missing on a
+   * shorter web console, 2026-12-22).  When a remote resize
+   * needs the grid smaller, unmaximize first and remember to
+   * restore on detach.  Unmaximizing is async (WM round-trip),
+   * so the desired grid size is kept and re-applied from the
+   * window-state-event handler once the state clears. */
+  gboolean pre_attach_maximized;
+  gboolean pre_attach_fullscreen;
+  gboolean unmaximized_for_remote;
+  gboolean remote_grid_valid;
+  glong remote_grid_cols;
+  glong remote_grid_rows;
+  gulong window_state_handler;
+
   GHashTable *window_ids; /* GtkWindow* -> window id (gint) */
   guint next_window_id;
 };
@@ -430,6 +448,90 @@ share_server_schedule_snapshot (TerminalShareServer *server)
       g_timeout_add (20, share_server_snapshot_timeout_cb, server);
 }
 
+static gboolean
+share_window_maximized_or_fullscreen (TerminalWindow *window)
+{
+  GdkWindow *gdk_window = gtk_widget_get_window (GTK_WIDGET (window));
+
+  if (gtk_window_is_maximized (GTK_WINDOW (window)))
+    return TRUE;
+  return gdk_window != NULL
+         && (gdk_window_get_state (gdk_window)
+             & (GDK_WINDOW_STATE_MAXIMIZED
+                | GDK_WINDOW_STATE_FULLSCREEN)) != 0;
+}
+
+/* Apply the remote's desired grid size to the host.  If the
+ * window is maximized/fullscreen and the grid must shrink,
+ * unmaximize first: the resize-window handler drops set_size
+ * in that state.  The state change is async, so set_size may
+ * still be dropped this time; share_window_state_cb re-applies
+ * the desired size once the WM clears the state.  Never fight
+ * the host user: after a local resize/maximize, leave the
+ * window state alone. */
+static void
+share_server_apply_remote_grid_size (TerminalShareServer *server,
+                                     glong grid_cols,
+                                     glong grid_rows)
+{
+  glong cur_cols, cur_rows;
+
+  server->remote_grid_cols = grid_cols;
+  server->remote_grid_rows = grid_rows;
+  server->remote_grid_valid = TRUE;
+
+  terminal_screen_get_size (server->attached_screen,
+                            &cur_cols, &cur_rows);
+  if (grid_cols == cur_cols && grid_rows == cur_rows)
+    return;
+
+  if (!server->local_resized
+      && server->attached_window != NULL
+      && (grid_cols < cur_cols || grid_rows < cur_rows)
+      && share_window_maximized_or_fullscreen (server->attached_window))
+    {
+      gtk_window_unfullscreen (GTK_WINDOW (server->attached_window));
+      gtk_window_unmaximize (GTK_WINDOW (server->attached_window));
+      server->unmaximized_for_remote = TRUE;
+    }
+
+  server->pending_remote_resize = TRUE;
+  terminal_screen_set_size (server->attached_screen,
+                            grid_cols, grid_rows);
+  share_server_schedule_snapshot (server);
+}
+
+static gboolean
+share_window_state_cb (GtkWidget *widget,
+                       GdkEventWindowState *event,
+                       gpointer user_data)
+{
+  TerminalShareServer *server = user_data;
+  glong cur_cols, cur_rows;
+
+  (void) widget;
+  (void) event;
+  if (server->attached_window == NULL
+      || server->attached_screen == NULL
+      || !server->remote_grid_valid
+      || server->local_resized
+      || share_window_maximized_or_fullscreen (server->attached_window))
+    return FALSE;
+
+  terminal_screen_get_size (server->attached_screen,
+                            &cur_cols, &cur_rows);
+  if (cur_cols != server->remote_grid_cols
+      || cur_rows != server->remote_grid_rows)
+    {
+      server->pending_remote_resize = TRUE;
+      terminal_screen_set_size (server->attached_screen,
+                                server->remote_grid_cols,
+                                server->remote_grid_rows);
+      share_server_schedule_snapshot (server);
+    }
+  return FALSE;
+}
+
 
 
 /* ------------------------------------------------------------------ */
@@ -603,6 +705,9 @@ share_attached_window_destroy_cb (GtkWidget *window,
   server->contents_handler = 0;
   server->title_handler = 0;
   server->attached_window_destroy_handler = 0;
+  server->window_state_handler = 0;
+  server->unmaximized_for_remote = FALSE;
+  server->remote_grid_valid = FALSE;
   share_server_client_close (server);
 }
 
@@ -615,6 +720,7 @@ share_server_detach_session (TerminalShareServer *server,
                              gboolean restore_size)
 {
   TerminalScreen *screen = server->attached_screen;
+  TerminalWindow *window = server->attached_window;
 
   if (server->snapshot_timeout_id != 0)
     {
@@ -628,6 +734,10 @@ share_server_detach_session (TerminalShareServer *server,
         g_signal_handler_disconnect (server->attached_window,
                                      server->attached_window_destroy_handler);
       server->attached_window_destroy_handler = 0;
+      if (server->window_state_handler != 0)
+        g_signal_handler_disconnect (server->attached_window,
+                                     server->window_state_handler);
+      server->window_state_handler = 0;
       if (server->switch_handler != 0)
         g_signal_handler_disconnect (notebook, server->switch_handler);
       if (server->page_added_handler != 0)
@@ -657,7 +767,20 @@ share_server_detach_session (TerminalShareServer *server,
           || rows != server->pre_attach_rows)
         terminal_screen_set_size (screen, server->pre_attach_cols,
                                   server->pre_attach_rows);
+      /* We unmaximized the host window for a smaller remote;
+       * put it back the way attach found it.  Skipped after a
+       * local resize/maximize: the host user owns the window
+       * state then. */
+      if (server->unmaximized_for_remote && window != NULL)
+        {
+          if (server->pre_attach_fullscreen)
+            gtk_window_fullscreen (GTK_WINDOW (window));
+          if (server->pre_attach_maximized)
+            gtk_window_maximize (GTK_WINDOW (window));
+        }
     }
+  server->unmaximized_for_remote = FALSE;
+  server->remote_grid_valid = FALSE;
 
   terminal_screen_share_snapshot_free (server->last_lines,
                                        server->last_rows);
@@ -809,13 +932,29 @@ share_server_client_frame_cb (const guint8 *data,
       server->attach_max_rows = server->pre_attach_rows;
       server->local_resized = FALSE;
       server->pending_remote_resize = FALSE;
+      server->pre_attach_maximized =
+          gtk_window_is_maximized (GTK_WINDOW (window));
+      {
+        GdkWindow *gdk_window =
+            gtk_widget_get_window (GTK_WIDGET (window));
+        server->pre_attach_fullscreen =
+            gdk_window != NULL
+            && (gdk_window_get_state (gdk_window)
+                & GDK_WINDOW_STATE_FULLSCREEN) != 0;
+      }
+      server->unmaximized_for_remote = FALSE;
+      server->remote_grid_valid = FALSE;
+      server->window_state_handler =
+          g_signal_connect (window, "window-state-event",
+                            G_CALLBACK (share_window_state_cb),
+                            server);
       share_server_set_client_connected (server, TRUE);
       share_server_send_sync (server);
     }
   else if (g_str_has_prefix (text, "RESIZE "))
     {
       glong client_cols = 0, client_rows = 0;
-      glong grid_cols, grid_rows, cur_cols, cur_rows;
+      glong grid_cols, grid_rows;
       if (sscanf (text, "RESIZE %ld %ld", &client_cols,
                   &client_rows) == 2
           && server->attached_screen != NULL)
@@ -830,15 +969,8 @@ share_server_client_frame_cb (const guint8 *data,
               grid_cols = MIN (server->attach_max_cols, client_cols);
               grid_rows = MIN (server->attach_max_rows,
                                client_rows - TERMSHARE_CHROME_ROWS);
-              terminal_screen_get_size (server->attached_screen,
-                                        &cur_cols, &cur_rows);
-              if (grid_cols != cur_cols || grid_rows != cur_rows)
-                {
-                  server->pending_remote_resize = TRUE;
-                  terminal_screen_set_size (server->attached_screen,
-                                            grid_cols, grid_rows);
-                  share_server_schedule_snapshot (server);
-                }
+              share_server_apply_remote_grid_size (server, grid_cols,
+                                                   grid_rows);
             }
         }
     }

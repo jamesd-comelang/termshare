@@ -105,9 +105,15 @@ remote. On attach and on remote resize, per dimension:
   field leaves the extra space in the remote terminal's own
   background, as before.
 
-On disconnect, the host grid is restored to its pre-attach size,
-unless the host user resized locally while the remote was attached,
-in which case their resize wins and no restore happens. If the host
+A maximized/fullscreen host window ignores grid resize requests
+(the VTE resize-window handler drops them in that state), so when
+a smaller remote needs the grid to shrink, the server unmaximizes
+the host window first and re-applies the size once the window
+manager clears the state. On disconnect, the host grid is restored
+to its pre-attach size and the window is re-maximized if the
+server unmaximized it, unless the host user resized locally while
+the remote was attached, in which case their resize wins and no
+restore happens. If the host
 user enlarges the grid beyond the remote terminal while attached,
 the client crops to its own size from the top: the bottom lines
 (prompt and latest output) stay visible and the top lines scroll
