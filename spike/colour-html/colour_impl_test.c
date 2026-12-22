@@ -1002,6 +1002,122 @@ main (int argc, char **argv)
     pump ();
   }
 
+  /* Cursor alignment (2026-12-22: remote cursor one line below
+   * the prompt, generally).  Replicate the server conversion in
+   * terminal_screen_get_share_snapshot_coloured(): abs_row from
+   * vte_terminal_get_cursor_position(), first_visible =
+   * (glong) adjustment value clamped to <= abs_row, cursor_row =
+   * CLAMP(abs_row - first_visible, 0, rows-1); snapshot text via
+   * terminal_share_colour_snapshot().  Assert the snapshot row at
+   * cursor_row is the prompt line.  Print adjustment geometry,
+   * abs_row and rows around the cursor as evidence either way. */
+  {
+    GtkWidget *win4 = gtk_window_new (GTK_WINDOW_TOPLEVEL);
+    GtkWidget *tw4 = vte_terminal_new ();
+    VteTerminal *t4 = VTE_TERMINAL (tw4);
+    int i;
+
+    vte_terminal_set_size (t4, 40, 12);
+    vte_terminal_set_scrollback_lines (t4, 1000);
+    gtk_container_add (GTK_CONTAINER (win4), tw4);
+    gtk_widget_show_all (win4);
+    pump ();
+
+#define CURSOR_CASE(label, needle, hard)                              \
+    do {                                                              \
+      GtkAdjustment *a4 = gtk_scrollable_get_vadjustment (            \
+          GTK_SCROLLABLE (t4));                                       \
+      glong col4 = -1, abs4 = -1, fv4, crow4;                         \
+      TerminalShareColourRow *snap4 = NULL;                           \
+      pump ();                                                        \
+      vte_terminal_get_cursor_position (t4, &col4, &abs4);            \
+      fv4 = a4 ? (glong) gtk_adjustment_get_value (a4) : 0;           \
+      if (fv4 < 0) fv4 = 0;                                           \
+      if (fv4 > abs4) fv4 = abs4;                                     \
+      crow4 = abs4 - fv4;                                             \
+      if (crow4 < 0) crow4 = 0;                                       \
+      if (crow4 > 11) crow4 = 11;                                     \
+      printf ("cursor-case %s: adj value=%.3f lower=%.3f "             \
+              "upper=%.3f page=%.3f abs_row=%ld col=%ld "             \
+              "first_visible=%ld cursor_row=%ld\n",                   \
+              label,                                                  \
+              a4 ? gtk_adjustment_get_value (a4) : -1.0,              \
+              a4 ? gtk_adjustment_get_lower (a4) : -1.0,              \
+              a4 ? gtk_adjustment_get_upper (a4) : -1.0,              \
+              a4 ? gtk_adjustment_get_page_size (a4) : -1.0,          \
+              abs4, col4, fv4, crow4);                                \
+      if (terminal_share_colour_snapshot (t4, fv4, 40, 12, &snap4))   \
+        {                                                             \
+          glong r4;                                                   \
+          for (r4 = 0; r4 < 12; r4++)                                 \
+            printf ("  snap[%ld]=[%s]%s\n", r4,                       \
+                    snap4[r4].text ? snap4[r4].text : "(null)",       \
+                    r4 == crow4 ? "  <-- cursor_row" : "");           \
+          if (hard)                                                   \
+            check (snap4[crow4].text != NULL                          \
+                   && strstr (snap4[crow4].text, needle) != NULL,     \
+                   "cursor: snap[cursor_row] is prompt (" label ")"); \
+          else if (!(snap4[crow4].text != NULL                        \
+                     && strstr (snap4[crow4].text, needle) != NULL))  \
+            note ("cursor: snap[cursor_row] not prompt (" label ")"); \
+          terminal_share_colour_snapshot_free (snap4, 12);            \
+        }                                                             \
+      else if (hard)                                                  \
+        check (0, "cursor snapshot TRUE (" label ")");                \
+      fflush (stdout);                                                \
+    } while (0)
+
+    /* A: no scrollback, prompt on row 2. */
+    vte_terminal_feed (t4, "line1\r\nline2\r\nPROMPT$ ", -1);
+    CURSOR_CASE ("no-scrollback", "PROMPT$", 1);
+
+    /* B: scrollback, prompt at bottom. */
+    for (i = 0; i < 30; i++)
+      {
+        char buf[32];
+        snprintf (buf, sizeof (buf), "HIST%02d\r\n", i);
+        vte_terminal_feed (t4, buf, -1);
+      }
+    vte_terminal_feed (t4, "PROMPT2$ ", -1);
+    CURSOR_CASE ("scrollback-bottom", "PROMPT2$", 1);
+
+    /* C: host scrolled up 5 rows (prompt below visible view). */
+    {
+      GtkAdjustment *a4 = gtk_scrollable_get_vadjustment (
+          GTK_SCROLLABLE (t4));
+      if (a4 != NULL)
+        gtk_adjustment_set_value (a4,
+                                  gtk_adjustment_get_value (a4) - 5);
+    }
+    CURSOR_CASE ("scrolled-up", "PROMPT2$", 0);
+    {
+      GtkAdjustment *a4 = gtk_scrollable_get_vadjustment (
+          GTK_SCROLLABLE (t4));
+      if (a4 != NULL)
+        gtk_adjustment_set_value (a4, gtk_adjustment_get_upper (a4));
+    }
+    pump ();
+
+    /* D: alt screen with scrollback behind it. */
+    vte_terminal_feed (t4, "\x1b[?1049h", -1);
+    vte_terminal_feed (t4, "alt1\r\nalt2\r\nALTPROMPT$ ", -1);
+    CURSOR_CASE ("alt-screen", "ALTPROMPT$", 1);
+    vte_terminal_feed (t4, "\x1b[?1049l", -1);
+    CURSOR_CASE ("alt-exit", "PROMPT2$", 0);
+
+    /* E: wrapped prompt (50 cells on 40-col grid), cursor on the
+     * second visual row of the prompt. */
+    vte_terminal_feed (t4, "\r\n", -1);
+    for (i = 0; i < 42; i++)
+      vte_terminal_feed (t4, "W", -1);
+    vte_terminal_feed (t4, "TAIL$ ", -1);
+    CURSOR_CASE ("wrapped-prompt", "TAIL$", 1);
+
+    gtk_widget_destroy (win4);
+    pump ();
+#undef CURSOR_CASE
+  }
+
   printf ("COLOUR IMPL TEST RESULT: %s (%d failures, %d notes)\n",
           failures == 0 ? "PASS" : "FAIL", failures, notes);
   return failures == 0 ? 0 : 1;
