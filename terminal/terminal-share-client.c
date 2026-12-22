@@ -62,6 +62,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -151,6 +152,20 @@ typedef struct
    * cells may wrap/clip in that console; user's choice. */
   glong override_cols;
   glong override_rows;
+  /* Size sources, in precedence order: override (above), then
+   * the terminal's own answer to a CSI 18t query made before
+   * attach (visual truth when the pty size lies), then the
+   * ioctl pty size.  ioctl_cols/rows is the pty size seen at
+   * query time, so a later SIGWINCH that leaves it unchanged
+   * keeps the queried size, while a real pty resize wins. */
+  glong queried_cols;
+  glong queried_rows;
+  glong ioctl_cols;
+  glong ioctl_rows;
+  /* Non-response bytes typed during the size query, replayed
+   * as input right after attach so no keystroke is eaten. */
+  gchar query_pending[256];
+  gsize query_pending_len;
   gchar *exit_message;
   int exit_code;
 } Client;
@@ -159,6 +174,8 @@ static void client_quit (Client *c, const gchar *message, int code);
 static void client_restore_terminal (Client *c);
 static void client_render_full (Client *c);
 static void client_send_resize (Client *c);
+static void client_forward_bytes (Client *c, const gchar *data,
+                                  gsize len);
 
 
 
@@ -185,21 +202,178 @@ client_parse_size (const gchar *text, glong *cols, glong *rows)
 }
 
 static gboolean
-client_get_size (Client *c)
+client_ioctl_size (glong *cols, glong *rows)
 {
   struct winsize ws;
+  int fd = isatty (STDIN_FILENO) ? STDIN_FILENO : STDOUT_FILENO;
+  if (ioctl (fd, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 || ws.ws_row == 0)
+    return FALSE;
+  *cols = ws.ws_col;
+  *rows = ws.ws_row;
+  return TRUE;
+}
+
+static gboolean
+client_get_size (Client *c)
+{
+  glong cols, rows;
   if (c->override_cols > 0 && c->override_rows > 0)
     {
       c->client_cols = c->override_cols;
       c->client_rows = c->override_rows;
       return TRUE;
     }
-  int fd = isatty (STDIN_FILENO) ? STDIN_FILENO : STDOUT_FILENO;
-  if (ioctl (fd, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 || ws.ws_row == 0)
-    return FALSE;
-  c->client_cols = ws.ws_col;
-  c->client_rows = ws.ws_row;
+  if (!client_ioctl_size (&cols, &rows))
+    {
+      if (c->queried_cols > 0 && c->queried_rows > 0)
+        {
+          c->client_cols = c->queried_cols;
+          c->client_rows = c->queried_rows;
+          return TRUE;
+        }
+      return FALSE;
+    }
+  if (c->queried_cols > 0 && c->queried_rows > 0
+      && cols == c->ioctl_cols && rows == c->ioctl_rows)
+    {
+      /* Pty size unchanged since the query: it was lying then
+       * and still is, keep the terminal's own answer.  A real
+       * pty resize (SIGWINCH with a new ioctl size) falls
+       * through and wins. */
+      c->client_cols = c->queried_cols;
+      c->client_rows = c->queried_rows;
+      return TRUE;
+    }
+  c->queried_cols = c->queried_rows = 0;
+  c->client_cols = cols;
+  c->client_rows = rows;
   return TRUE;
+}
+
+/* Ask the terminal itself how big it is: CSI 18t (report text
+ * area size in characters), answered as CSI 8;rows;cols t by
+ * xterm and xterm.js-based consoles.  Some consoles report a
+ * lying pty size (web SSH: 80x23 in a much larger visual area,
+ * 2026-12-22); the terminal's own answer is the visual truth.
+ * Runs before attach, before raw mode/alt screen: termios is
+ * borrowed and restored, the wait is ~150 ms, and any
+ * non-response bytes typed meanwhile are buffered in
+ * query_pending and replayed as input after attach.  No
+ * answer, garbage, or a non-tty: fall back to ioctl silently. */
+static void
+client_query_terminal_size (Client *c)
+{
+  struct termios saved, raw;
+  gchar buf[256];
+  gsize len = 0;
+  gint64 deadline;
+  gsize i;
+
+  if (!isatty (STDIN_FILENO) || !isatty (STDOUT_FILENO))
+    return;
+  if (!client_ioctl_size (&c->ioctl_cols, &c->ioctl_rows))
+    c->ioctl_cols = c->ioctl_rows = 0;
+  if (tcgetattr (STDIN_FILENO, &saved) != 0)
+    return;
+  raw = saved;
+  cfmakeraw (&raw);
+  raw.c_cc[VMIN] = 0;
+  raw.c_cc[VTIME] = 0;
+  if (tcsetattr (STDIN_FILENO, TCSANOW, &raw) != 0)
+    return;
+  if (write (STDOUT_FILENO, "\e[18t", 5) != 5)
+    {
+      tcsetattr (STDIN_FILENO, TCSANOW, &saved);
+      return;
+    }
+
+  deadline = g_get_monotonic_time () + 150 * 1000;
+  while (len < sizeof (buf) - 1)
+    {
+      fd_set rfds;
+      struct timeval tv;
+      gint64 remain = deadline - g_get_monotonic_time ();
+      int sel;
+      ssize_t n;
+
+      if (remain <= 0)
+        break;
+      FD_ZERO (&rfds);
+      FD_SET (STDIN_FILENO, &rfds);
+      tv.tv_sec = remain / 1000000;
+      tv.tv_usec = remain % 1000000;
+      sel = select (STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
+      if (sel <= 0)
+        break;
+      n = read (STDIN_FILENO, buf + len, sizeof (buf) - 1 - len);
+      if (n <= 0)
+        break;
+      len += (gsize) n;
+      buf[len] = '\0';
+      if (strstr (buf, "\e[8;") != NULL && strchr (buf, 't') != NULL)
+        break; /* full response in hand, stop waiting */
+    }
+  tcsetattr (STDIN_FILENO, TCSANOW, &saved);
+  buf[len] = '\0';
+
+  /* Extract CSI 8;rows;cols t wherever it sits; every other
+   * byte is user input typed during the query. */
+  for (i = 0; i < len; )
+    {
+      glong rows = 0, cols = 0;
+      int consumed = 0;
+      if (buf[i] == '\e'
+          && sscanf (buf + i, "\e[8;%ld;%ldt%n",
+                     &rows, &cols, &consumed) == 2
+          && consumed > 0 && cols >= 1
+          && rows > TERMSHARE_CHROME_ROWS)
+        {
+          c->queried_cols = cols;
+          c->queried_rows = rows;
+          i += (gsize) consumed;
+          continue;
+        }
+      if (buf[i] == '\e' && i + 1 < len && buf[i + 1] == '['
+          && i + 2 < len && buf[i + 2] == '8'
+          && strchr (buf + i, 't') == NULL)
+        break; /* truncated response at timeout: drop it */
+      if (c->query_pending_len < sizeof (c->query_pending))
+        c->query_pending[c->query_pending_len++] = buf[i];
+      i++;
+    }
+}
+
+/* Tell the user, before attach, what size will be sent as
+ * RESIZE and where it came from. */
+static void
+client_print_local_size (Client *c)
+{
+  client_get_size (c);
+  if (c->override_cols > 0 && c->override_rows > 0)
+    {
+      g_print ("Local console: %ldx%ld (override --size)",
+               c->override_cols, c->override_rows);
+      if (c->ioctl_cols > 0)
+        g_print (", pty reports %ldx%ld",
+                 c->ioctl_cols, c->ioctl_rows);
+      if (c->queried_cols > 0)
+        g_print (", terminal reports %ldx%ld",
+                 c->queried_cols, c->queried_rows);
+      g_print (" -- using %ldx%ld\n",
+               c->client_cols, c->client_rows);
+    }
+  else if (c->queried_cols > 0 && c->queried_rows > 0
+           && (c->queried_cols != c->ioctl_cols
+               || c->queried_rows != c->ioctl_rows))
+    g_print ("Local console: pty reports %ldx%ld, terminal "
+             "reports %ldx%ld -- using %ldx%ld\n",
+             c->ioctl_cols, c->ioctl_rows,
+             c->queried_cols, c->queried_rows,
+             c->client_cols, c->client_rows);
+  else
+    g_print ("Local console: %ldx%ld\n",
+             c->client_cols, c->client_rows);
+  fflush (stdout);
 }
 
 static void
@@ -1866,6 +2040,12 @@ client_pick_and_attach (Client *c, gchar **lines, gsize n_lines)
         terminal_share_frame_writer_queue_text (c->writer, attach);
         g_free (attach);
         client_send_resize (c);
+        if (c->query_pending_len > 0)
+          {
+            client_forward_bytes (c, c->query_pending,
+                                  c->query_pending_len);
+            c->query_pending_len = 0;
+          }
       }
       return;
     }
@@ -1874,6 +2054,7 @@ client_pick_and_attach (Client *c, gchar **lines, gsize n_lines)
    * with " | ". window_number counts windows in list order, which
    * is the same order the ids array above was built in, so picking
    * number N maps to ids[N-1]. */
+  client_print_local_size (c);
   client_print_session_list (lines, n_lines, TRUE);
   window_number = ids->len;
 
@@ -1906,6 +2087,12 @@ client_pick_and_attach (Client *c, gchar **lines, gsize n_lines)
     terminal_share_frame_writer_queue_text (c->writer, attach);
     g_free (attach);
     client_send_resize (c);
+    if (c->query_pending_len > 0)
+      {
+        client_forward_bytes (c, c->query_pending,
+                              c->query_pending_len);
+        c->query_pending_len = 0;
+      }
   }
 }
 
@@ -2624,10 +2811,21 @@ main (int argc, char **argv)
       }
   }
 
-  if (!c.list_mode && !client_get_size (&c))
+  if (!c.list_mode)
     {
-      g_printerr ("termshare-client: cannot determine terminal size\n");
-      return 1;
+      /* Tell the user the local console size before attach:
+       * ask the terminal itself (CSI 18t) in case the pty size
+       * lies, then print what RESIZE will send. */
+      client_query_terminal_size (&c);
+      if (!client_get_size (&c))
+        {
+          g_printerr ("termshare-client: cannot determine "
+                      "terminal size\n");
+          return 1;
+        }
+      if (c.target_set)
+        client_print_local_size (&c);
+      /* Otherwise the session picker prints it above the list. */
     }
   if (!c.list_mode && c.client_rows <= TERMSHARE_CHROME_ROWS)
     {

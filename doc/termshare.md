@@ -125,11 +125,18 @@ off. That is a host-owner override, not a remote resize.
 
 Some consoles report a pty size that lies about the visual area
 (a web SSH console reported 80x23 in a much larger area, so the
-host faithfully shrank to 80x20).  `termshare-client --size
-COLSxROWS` (or `TERMSHARE_SIZE=COLSxROWS`) overrides the reported
-size for both the `RESIZE` sent to the host and the client's
-rendering dimensions.  Rendering beyond the real pty cells may
-wrap or clip in that console; that is the user's choice.
+host faithfully shrank to 80x20).  Before attaching, the client
+prints its local console size and asks the terminal itself
+(CSI 18t, answered `CSI 8;rows;cols t` by xterm/xterm.js); if
+the terminal's answer differs from the pty size, the answer
+wins and both sizes are printed.  No answer within ~150 ms
+falls back to the pty size silently, and keystrokes typed
+during the query are replayed after attach.
+`termshare-client --size COLSxROWS` (or
+`TERMSHARE_SIZE=COLSxROWS`) overrides both for the `RESIZE`
+sent to the host and the client's rendering dimensions.
+Rendering beyond the real pty cells may wrap or clip in that
+console; that is the user's choice.
 `TERMSHARE_DEBUG=1` in the host environment logs the
 resize/restore chain to `~/.cache/termshare/resize.log`; in the
 client it prints each sent `RESIZE` to stderr.
