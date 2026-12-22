@@ -52,6 +52,31 @@ G_BEGIN_DECLS
  * the remote target before size changes count as local again. */
 #define TERMINAL_SHARE_REMOTE_RESIZE_SETTLE_US (5 * G_USEC_PER_SEC)
 
+/* Hard cap on one resize sequence, however actively it retries:
+ * past this, size changes count as local again, so a WM that
+ * will never grant the target cannot make the server fight the
+ * host user forever. */
+#define TERMINAL_SHARE_REMOTE_RESIZE_HARD_US (30 * G_USEC_PER_SEC)
+
+/* While the server is actively retrying (issuing explicit
+ * window geometry resizes), each attempt extends the settle
+ * deadline: a slow WM geometry sequence must not expire into
+ * "local resize" halfway and stop the fight at the default
+ * 80x23 geometry (live report 2026-12-22).  Bounded by the
+ * hard deadline. */
+static inline gint64
+terminal_share_extend_settle_deadline (gint64 now_us,
+                                       gint64 deadline_us,
+                                       gint64 hard_deadline_us)
+{
+  gint64 extended = now_us + TERMINAL_SHARE_REMOTE_RESIZE_SETTLE_US;
+  if (extended < deadline_us)
+    extended = deadline_us;
+  if (extended > hard_deadline_us)
+    extended = hard_deadline_us;
+  return extended;
+}
+
 typedef enum
 {
   /* Host user resized: remote ceiling moves, no detach restore. */

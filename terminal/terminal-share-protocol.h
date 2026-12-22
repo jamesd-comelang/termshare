@@ -61,7 +61,13 @@
  *
  * Server -> client:
  *   WELCOME 1\n
- *   LIST\nWINDOW <id>\t<title>\nTAB <window-id>\t<tab-id>\t<active 0/1>\t<title>\nEND\n
+ *   LIST\nWINDOW <id>\t<title>[\t<host-cols>x<host-rows>]\nTAB <window-id>\t<tab-id>\t<active 0/1>\t<title>\nEND\n
+ *     (host grid size is an optional trailing WINDOW field so
+ *     the client picker can show the resulting grid size before
+ *     attach: min(host-cols, local-cols) x
+ *     min(host-rows, local-rows - 3).  Old clients ignore it;
+ *     new clients parse it when present, an old server simply
+ *     omits it and no math is shown)
  *   SYNC <cols> <rows> <cursor-col> <cursor-row> [<bg-rrggbb>]\n
  *   TABBAR <active-index> <close-buttons 0/1>\t<title>\t<title>...\n
  *     (close-buttons is the host's misc-tab-close-buttons

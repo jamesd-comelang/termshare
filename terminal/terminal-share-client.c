@@ -393,8 +393,9 @@ client_print_local_size (Client *c)
              c->queried_cols, c->queried_rows);
   else
     g_print (", terminal did not answer");
-  g_print (" -- using %ldx%ld\n",
-           c->client_cols, c->client_rows);
+  /* No "-- using WxH" here: the grid is capped by the host
+   * size, which the picker/direct-attach math below shows. */
+  g_print ("\n");
   fflush (stdout);
 }
 
@@ -1941,19 +1942,54 @@ client_send_resize (Client *c)
 }
 
 
+/* Host grid size from a WINDOW line's optional trailing
+ * "<cols>x<rows>" field.  FALSE for an old server. */
+static gboolean
+client_parse_window_host_size (const gchar *line,
+                               glong *host_cols, glong *host_rows)
+{
+  gchar **f = g_strsplit (line, "\t", -1);
+  gboolean ok = FALSE;
+  if (f[2] != NULL
+      && sscanf (f[2], "%ldx%ld", host_cols, host_rows) == 2
+      && *host_cols > 0 && *host_rows > 0)
+    ok = TRUE;
+  g_strfreev (f);
+  return ok;
+}
+
+/* "host 190x49, grid will be 190x42" for a local console of
+ * session_cols x session_rows: grid cols cap at the host,
+ * grid rows cap at local rows minus the 3 chrome rows. */
+static void
+client_print_grid_math (Client *c, glong host_cols, glong host_rows)
+{
+  if (c->session_cols > 0 && c->session_rows > TERMSHARE_CHROME_ROWS)
+    g_print (" [host %ldx%ld, grid will be %ldx%ld]",
+             host_cols, host_rows,
+             MIN (host_cols, c->session_cols),
+             MIN (host_rows,
+                  c->session_rows - TERMSHARE_CHROME_ROWS));
+  else
+    g_print (" [host %ldx%ld]", host_cols, host_rows);
+}
+
 /* Print one line per window: "<label>  <tab1>* | <tab2> | ...".
  * The label is the sequential number when numbered is TRUE, else
  * the window id from the WINDOW line. Tab titles are what the user
  * recognises a session by, so the window title is not shown, except
  * as a fallback for a window with no tabs at all. The active tab
- * gets a trailing "*". */
+ * gets a trailing "*".  When the server reports the host grid
+ * size, the resulting grid math rides on the same line. */
 static void
-client_print_session_list (gchar **lines, gsize n_lines,
+client_print_session_list (Client *c, gchar **lines, gsize n_lines,
                            gboolean numbered)
 {
   guint number = 0;
   guint window_id = 0;
   gchar *window_title = NULL;
+  glong host_cols = 0, host_rows = 0;
+  gboolean have_host = FALSE;
   GString *tabs = NULL;
   gsize i;
 
@@ -1966,9 +2002,12 @@ client_print_session_list (gchar **lines, gsize n_lines,
             {
               {
                 gchar *label = g_strdup_printf ("%u", numbered ? number : window_id);
-                g_print ("%s  %s\n", label,
+                g_print ("%s  %s", label,
                          tabs->len > 0 ? tabs->str
                                        : (window_title != NULL ? window_title : ""));
+                if (have_host)
+                  client_print_grid_math (c, host_cols, host_rows);
+                g_print ("\n");
                 g_free (label);
               }
               g_string_free (tabs, TRUE);
@@ -1978,6 +2017,9 @@ client_print_session_list (gchar **lines, gsize n_lines,
             }
           number++;
           window_id = (guint) atoi (lines[i] + 7);
+          have_host = client_parse_window_host_size (lines[i],
+                                                     &host_cols,
+                                                     &host_rows);
           {
             gchar **f = g_strsplit (lines[i], "\t", -1);
             window_title = g_strdup (f[1] != NULL ? f[1] : "");
@@ -2003,9 +2045,12 @@ client_print_session_list (gchar **lines, gsize n_lines,
     {
       {
         gchar *label = g_strdup_printf ("%u", numbered ? number : window_id);
-        g_print ("%s  %s\n", label,
+        g_print ("%s  %s", label,
                  tabs->len > 0 ? tabs->str
                                : (window_title != NULL ? window_title : ""));
+        if (have_host)
+          client_print_grid_math (c, host_cols, host_rows);
+        g_print ("\n");
         g_free (label);
       }
       g_string_free (tabs, TRUE);
@@ -2058,6 +2103,25 @@ client_pick_and_attach (Client *c, gchar **lines, gsize n_lines)
       {
         gchar *attach = g_strdup_printf ("ATTACH %u\n",
                                          c->target_window_id);
+        /* Host/grid math before attach, same as the picker. */
+        for (i = 1; i < n_lines; i++)
+          {
+            glong host_cols = 0, host_rows = 0;
+            if (g_str_has_prefix (lines[i], "WINDOW ")
+                && (guint) atoi (lines[i] + 7) == c->target_window_id
+                && client_parse_window_host_size (lines[i], &host_cols,
+                                                  &host_rows))
+              {
+                g_print ("Host: %ldx%ld; grid will be %ldx%ld\n",
+                         host_cols, host_rows,
+                         MIN (host_cols, c->session_cols),
+                         MIN (host_rows,
+                              c->session_rows
+                                - TERMSHARE_CHROME_ROWS));
+                fflush (stdout);
+                break;
+              }
+          }
         client_enter_raw (c);
         c->attached = TRUE;
         terminal_share_frame_writer_queue_text (c->writer, attach);
@@ -2078,7 +2142,7 @@ client_pick_and_attach (Client *c, gchar **lines, gsize n_lines)
    * is the same order the ids array above was built in, so picking
    * number N maps to ids[N-1]. */
   client_print_local_size (c);
-  client_print_session_list (lines, n_lines, TRUE);
+  client_print_session_list (c, lines, n_lines, TRUE);
   window_number = ids->len;
 
   {
@@ -2173,7 +2237,7 @@ client_frame_cb (const guint8 *data, gsize len, gpointer user_data)
     {
       if (c->list_mode)
         {
-          client_print_session_list (lines, n_lines, FALSE);
+          client_print_session_list (c, lines, n_lines, FALSE);
           client_quit (c, NULL, 0);
           g_strfreev (lines);
           return;

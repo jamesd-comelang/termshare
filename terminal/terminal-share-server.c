@@ -80,6 +80,7 @@ struct _TerminalShareServer
    * settle deadline passes; see terminal-share-resize.h. */
   gboolean pending_remote_resize;
   gint64 remote_resize_deadline_us;
+  gint64 remote_resize_hard_deadline_us;
   /* Grid size and time of the last set_size retry, so retries
    * fire when the grid moved, or at most every 250 ms while it
    * is stuck off-target, never in a busy loop. */
@@ -594,15 +595,142 @@ share_window_maximized_or_fullscreen (TerminalWindow *window)
 }
 
 static void
-share_server_remote_resize_pending (TerminalShareServer *server)
+share_server_remote_resize_pending (TerminalShareServer *server,
+                                    gboolean reset_hard_deadline)
 {
+  gint64 now = g_get_monotonic_time ();
   server->pending_remote_resize = TRUE;
   server->remote_resize_deadline_us =
-      g_get_monotonic_time ()
-      + TERMINAL_SHARE_REMOTE_RESIZE_SETTLE_US;
+      now + TERMINAL_SHARE_REMOTE_RESIZE_SETTLE_US;
+  if (reset_hard_deadline
+      || server->remote_resize_hard_deadline_us <= now)
+    server->remote_resize_hard_deadline_us =
+        now + TERMINAL_SHARE_REMOTE_RESIZE_HARD_US;
+  if (server->remote_resize_deadline_us
+      > server->remote_resize_hard_deadline_us)
+    server->remote_resize_deadline_us =
+        server->remote_resize_hard_deadline_us;
   server->remote_retry_cols = -1;
   server->remote_retry_rows = -1;
   server->remote_retry_time_us = 0;
+}
+
+/* Explicitly resize the host *window* to the remote target
+ * grid geometry.  terminal_screen_set_size alone only sets the
+ * VTE grid size request; it does not move the window.  After
+ * unmaximize the WM restores the pre-maximize geometry -- for
+ * a session-script window created then maximized, that is the
+ * default 80x23 -- and nothing in the set_size path issues a
+ * gtk_window_resize to fight it, so the host landed at 80x23
+ * despite a correct 209x45 RESIZE and a 190x42 target (live
+ * report 2026-12-22).  force_resize_window computes the exact
+ * pixel size from char geometry + chrome and calls
+ * gtk_window_resize; here we first clamp the window position
+ * into the monitor work area (position only, never the size)
+ * so a 190-column window at an old position does not overflow
+ * the work area and get clamped/reset by the WM. */
+static void
+share_server_force_target_geometry (TerminalShareServer *server,
+                                    const gchar *reason)
+{
+  GtkWindow *window;
+  glong char_width = 0, char_height = 0;
+  glong cur_cols = 0, cur_rows = 0;
+  gint xpad = 0, ypad = 0;
+  gint win_x = 0, win_y = 0, win_w = 0, win_h = 0;
+  gint est_w, est_h, chrome_w, chrome_h;
+  GdkDisplay *display;
+  GdkMonitor *monitor = NULL;
+  GdkRectangle work = { 0, 0, 0, 0 };
+  gboolean have_work = FALSE;
+
+  if (server->attached_window == NULL
+      || server->attached_screen == NULL
+      || !server->remote_grid_valid)
+    return;
+  window = GTK_WINDOW (server->attached_window);
+  if (!gtk_widget_get_realized (GTK_WIDGET (window))
+      || !gtk_widget_get_realized (
+             GTK_WIDGET (server->attached_screen)))
+    {
+      share_debug_log ("force-geometry %s: not realized, set_size only",
+                       reason);
+      terminal_screen_set_size (server->attached_screen,
+                                server->remote_grid_cols,
+                                server->remote_grid_rows);
+      return;
+    }
+
+  terminal_screen_get_geometry (server->attached_screen,
+                                &char_width, &char_height,
+                                &xpad, &ypad);
+  terminal_screen_get_size (server->attached_screen,
+                            &cur_cols, &cur_rows);
+  gtk_window_get_position (window, &win_x, &win_y);
+  gtk_window_get_size (window, &win_w, &win_h);
+  /* Chrome estimate for logging/clamping; force_resize_window
+   * recomputes the exact pixel size itself. */
+  chrome_w = win_w - (gint) (char_width * cur_cols) - xpad;
+  chrome_h = win_h - (gint) (char_height * cur_rows) - ypad;
+  if (chrome_w < 0)
+    chrome_w = 0;
+  if (chrome_h < 0)
+    chrome_h = 0;
+  est_w = chrome_w + xpad
+          + (gint) (char_width * server->remote_grid_cols);
+  est_h = chrome_h + ypad
+          + (gint) (char_height * server->remote_grid_rows);
+
+  display = gtk_widget_get_display (GTK_WIDGET (window));
+  if (display != NULL)
+    monitor = gdk_display_get_monitor_at_window (
+        display, gtk_widget_get_window (GTK_WIDGET (window)));
+  if (monitor != NULL)
+    {
+      gdk_monitor_get_workarea (monitor, &work);
+      have_work = work.width > 0 && work.height > 0;
+    }
+  share_debug_log ("force-geometry %s: target %ldx%ld cur %ldx%ld "
+                   "char %ldx%ld est_px %dx%d pos %d,%d win %dx%d "
+                   "workarea %d,%d %dx%d have_work=%d",
+                   reason, server->remote_grid_cols,
+                   server->remote_grid_rows, cur_cols, cur_rows,
+                   char_width, char_height, est_w, est_h,
+                   win_x, win_y, win_w, win_h,
+                   work.x, work.y, work.width, work.height,
+                   have_work);
+  if (have_work)
+    {
+      gint new_x = win_x, new_y = win_y;
+      if (new_x + est_w > work.x + work.width)
+        new_x = work.x + work.width - est_w;
+      if (new_y + est_h > work.y + work.height)
+        new_y = work.y + work.height - est_h;
+      if (new_x < work.x)
+        new_x = work.x;
+      if (new_y < work.y)
+        new_y = work.y;
+      if (new_x != win_x || new_y != win_y)
+        {
+          share_debug_log ("force-geometry %s: move %d,%d -> %d,%d "
+                           "(work-area clamp, size unchanged)",
+                           reason, win_x, win_y, new_x, new_y);
+          gtk_window_move (window, new_x, new_y);
+        }
+    }
+
+  /* Refresh geometry hints (base/inc/min, no max) for the
+   * current char geometry before the resize, then issue the
+   * explicit window resize.  set_size first so the VTE grid
+   * request matches even if the WM rounds the window. */
+  terminal_screen_set_window_geometry_hints (server->attached_screen,
+                                             window);
+  terminal_screen_set_size (server->attached_screen,
+                            server->remote_grid_cols,
+                            server->remote_grid_rows);
+  terminal_screen_force_resize_window (server->attached_screen, window,
+                                       server->remote_grid_cols,
+                                       server->remote_grid_rows);
 }
 
 /* Re-apply the remote target grid size while a server-initiated
@@ -673,13 +801,24 @@ share_server_retry_remote_grid_size (TerminalShareServer *server)
   server->remote_retry_cols = cur_cols;
   server->remote_retry_rows = cur_rows;
   server->remote_retry_time_us = g_get_monotonic_time ();
-  share_debug_log ("retry: set_size %ldx%ld (cur %ldx%ld)",
+  /* Actively retrying: extend the settle deadline (hard-capped)
+   * so intermediate/default geometry is never classified local
+   * while the sequence is still being driven. */
+  server->remote_resize_deadline_us =
+      terminal_share_extend_settle_deadline (
+          server->remote_retry_time_us,
+          server->remote_resize_deadline_us,
+          server->remote_resize_hard_deadline_us);
+  share_debug_log ("retry: force target %ldx%ld (cur %ldx%ld) "
+                   "deadline_in_ms=%lld",
                    server->remote_grid_cols, server->remote_grid_rows,
-                   cur_cols, cur_rows);
-  terminal_screen_set_size (server->attached_screen,
-                            server->remote_grid_cols,
-                            server->remote_grid_rows);
+                   cur_cols, cur_rows,
+                   (long long) ((server->remote_resize_deadline_us
+                                 - server->remote_retry_time_us)
+                                / 1000));
+  share_server_force_target_geometry (server, "retry");
   share_server_schedule_snapshot (server);
+  share_server_schedule_remote_retry (server);
 }
 
 static gboolean
@@ -759,9 +898,20 @@ share_server_apply_remote_grid_size (TerminalShareServer *server,
       server->unmaximized_for_remote = TRUE;
     }
 
-  share_server_remote_resize_pending (server);
-  terminal_screen_set_size (server->attached_screen,
-                            grid_cols, grid_rows);
+  share_server_remote_resize_pending (server, TRUE);
+  if (!share_window_maximized_or_fullscreen (server->attached_window))
+    share_server_force_target_geometry (server, "apply");
+  else
+    {
+      /* Unmaximize still in flight: set_size will be dropped,
+       * window-state/allocate/retry force the geometry once
+       * the state clears. */
+      share_debug_log ("apply: still maximized/fullscreen, "
+                       "geometry forced on state clear");
+      terminal_screen_set_size (server->attached_screen,
+                                grid_cols, grid_rows);
+      share_server_schedule_remote_retry (server);
+    }
   share_server_schedule_snapshot (server);
 }
 
@@ -836,7 +986,7 @@ share_window_state_cb (GtkWidget *widget,
   /* The WM cleared maximized/fullscreen: the unmaximize geometry
    * may still be in flight, so restart the settle window and
    * drive the grid to the remote target. */
-  share_server_remote_resize_pending (server);
+  share_server_remote_resize_pending (server, FALSE);
   share_server_retry_remote_grid_size (server);
   return FALSE;
 }
@@ -846,8 +996,17 @@ share_window_allocate_cb (GtkWidget *widget,
                           GtkAllocation *allocation,
                           gpointer user_data)
 {
-  (void) widget;
-  (void) allocation;
+  TerminalShareServer *server = user_data;
+  if (server->pending_remote_resize)
+    {
+      gint win_x = 0, win_y = 0;
+      gtk_window_get_position (GTK_WINDOW (widget), &win_x, &win_y);
+      share_debug_log ("allocate: %dx%d at %d,%d pending target "
+                       "%ldx%ld local=%d",
+                       allocation->width, allocation->height,
+                       win_x, win_y, server->remote_grid_cols,
+                       server->remote_grid_rows, server->local_resized);
+    }
   /* Allocation landed: maximized geometry may have raised the
    * real host maximum past a small recorded ceiling; then, if
    * the grid is still not at the remote target, re-apply
@@ -1234,7 +1393,22 @@ share_server_client_frame_cb (const guint8 *data,
           id = share_server_register_window (server, window);
           win_title = sanitize_title (gtk_window_get_title (win));
           clean = win_title;
-          g_string_append_printf (s, "WINDOW %u\t%s\n", id, clean);
+          /* Host grid size as an optional trailing field, so
+           * the client picker can show the resulting grid math
+           * before attach (local 209x45 capped by host 190x49
+           * is a 190x42 grid, not "using 209x45").  Old clients
+           * split on tabs and ignore fields past the title. */
+          {
+            TerminalScreen *active = terminal_window_get_active (window);
+            glong host_cols = 0, host_rows = 0;
+            if (active != NULL)
+              terminal_screen_get_size (active, &host_cols, &host_rows);
+            if (host_cols > 0 && host_rows > 0)
+              g_string_append_printf (s, "WINDOW %u\t%s\t%ldx%ld\n",
+                                      id, clean, host_cols, host_rows);
+            else
+              g_string_append_printf (s, "WINDOW %u\t%s\n", id, clean);
+          }
           g_free (clean);
           notebook = share_window_notebook (window);
           n_pages = gtk_notebook_get_n_pages (notebook);

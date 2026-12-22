@@ -110,9 +110,20 @@ A maximized/fullscreen host window ignores grid resize requests
 a smaller remote needs the grid to shrink, the server unmaximizes
 the host window first and re-applies the size until the grid
 settles at the remote target: unmaximizing lands on the small
-pre-maximize geometry first, and that intermediate size is part
-of the server-initiated sequence, not a local resize, so it
-neither caps the remote ceiling nor cancels the restore. On
+pre-maximize geometry first (for a window created then
+maximized, the default 80x23), and that intermediate size is
+part of the server-initiated sequence, not a local resize, so
+it neither caps the remote ceiling nor cancels the restore.
+Setting the VTE grid size alone does not move the window, so
+the server explicitly resizes the window to the target pixel
+geometry (clamping the window position, never the size, into
+the monitor work area) and retries from window-state,
+allocation and snapshot observations until the grid reaches
+the target; each retry extends the settle deadline, hard-
+capped, so a slow WM sequence cannot expire into a "local
+resize" halfway.  `TERMSHARE_DEBUG=1` logs the computed
+pixel size, window position/allocation, work area and each
+retry outcome to `~/.cache/termshare/resize.log`. On
 disconnect, the host grid is restored to its pre-attach size and
 the window is re-maximized if the server unmaximized it, unless
 the host user resized locally while the remote was attached
@@ -132,7 +143,11 @@ console size with its source (`override`, `terminal`, or
 `pty`), both reported sizes, and the size it will use.  The
 terminal's answer wins over the pty size; no answer within
 ~150 ms falls back to the pty size, and keystrokes typed
-during the query are replayed after attach.  Whatever size is
+during the query are replayed after attach.  The server
+reports each window's host grid size in the session list, so
+the picker (and direct attach) shows the math before
+attaching, e.g. local console 209x45, host 190x49, grid will
+be 190x42 -- the local size alone is not the grid size.  Whatever size is
 determined and printed before attach is frozen as the session
 size and is what `RESIZE` sends, sticky against later pty
 size flips (the web console flips its pty to 80x23 during

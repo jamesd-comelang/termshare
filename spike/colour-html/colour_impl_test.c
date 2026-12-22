@@ -1653,6 +1653,31 @@ main (int argc, char **argv)
                TRUE, 120, 35, FALSE, t0, deadline, 120, 35)
                == TERMINAL_SHARE_SIZE_REMOTE_SETTLED,
            "resize: at target without pending is settled");
+    /* Deadline extension while actively retrying (2026-12-22
+     * live: RESIZE 209x45, target 190x42, host landed at the
+     * default 80x23 geometry).  Each retry pushes the settle
+     * deadline out, hard-capped, so intermediate geometry is
+     * never classified local mid-sequence. */
+    {
+      const gint64 hard = t0 + TERMINAL_SHARE_REMOTE_RESIZE_HARD_US;
+      gint64 extended = terminal_share_extend_settle_deadline (
+          deadline - 100000, deadline, hard);
+      check (extended == deadline - 100000
+                             + TERMINAL_SHARE_REMOTE_RESIZE_SETTLE_US,
+             "resize: retry extends settle deadline");
+      check (terminal_share_classify_size_change (
+                 TRUE, 190, 42, TRUE, deadline + 1000000, extended,
+                 80, 23)
+                 == TERMINAL_SHARE_SIZE_REMOTE_INTERMEDIATE,
+             "resize: default 80x23 intermediate, not local, "
+             "while retrying");
+      check (terminal_share_extend_settle_deadline (
+                 hard - 100000, extended, hard) == hard,
+             "resize: extension hard-capped");
+      check (terminal_share_extend_settle_deadline (
+                 t0, deadline, hard) == deadline,
+             "resize: extension never shrinks deadline");
+    }
   }
 
   printf ("COLOUR IMPL TEST RESULT: %s (%d failures, %d notes)\n",
