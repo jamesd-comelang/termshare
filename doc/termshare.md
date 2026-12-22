@@ -62,7 +62,12 @@ starting at the active tab and wrapping at both ends; Enter jumps
 to the selected tab. The selected tab is kept visible when the
 tab bar overflows. Everything else is forwarded verbatim
 to the host tab, so arrows and Ctrl-C work as locally. Detaching
-restores the caller's terminal via the alternate screen.
+restores the caller's terminal via the alternate screen. While
+attached the client disables autowrap (DECAWM, `ESC[?7l`, restored
+on detach): a full-width bottom row writes the bottom-right cell,
+and some terminals (Windows Terminal) scroll on that cell instead
+of deferring the wrap, which shifted the content one line up under
+the cursor.
 
 Ctrl+\ again while in tab-jump mode enters menu mode: the client
 fetches the host window's menu structure and navigates it modally

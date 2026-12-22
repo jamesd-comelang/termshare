@@ -183,8 +183,21 @@ client_enter_raw (Client *c)
   tcsetattr (STDIN_FILENO, TCSANOW, &raw);
   c->raw_mode = TRUE;
   /* Alternate screen + clear; exiting it restores the caller's
-   * terminal content. */
-  write (STDOUT_FILENO, "\e[?1049h\e[2J", 12);
+   * terminal content.  Autowrap (DECAWM) is disabled for the
+   * whole attach: rows render up to the full client width
+   * (full-width TUI status/input rows; server-padded rows and
+   * background fill to the panel edge), including the
+   * bottom-right cell, and all positioning is absolute, so
+   * wrapping is never wanted.  With autowrap on, writing that
+   * last cell leaves a pending wrap; VTE/xterm cancel it on
+   * the next cursor move, but Windows Terminal scrolls
+   * instead -- each render of a full-width bottom row shifted
+   * the content up one line under the absolutely-positioned
+   * cursor (cursor one line below the prompt, last line
+   * visibly scrolling; 2026-12-22, on a pre-bg-fill build:
+   * the trigger was full-width row content). */
+  write (STDOUT_FILENO, "\e[?1049h\e[?7l\e[2J",
+         sizeof ("\e[?1049h\e[?7l\e[2J") - 1);
   c->alt_screen = TRUE;
 }
 
@@ -193,7 +206,10 @@ client_restore_terminal (Client *c)
 {
   if (c->alt_screen)
     {
-      write (STDOUT_FILENO, "\e[?1049l\e[?25h", 14);
+      /* Re-enable autowrap before leaving the alternate screen,
+       * so the caller's shell gets its terminal back as found. */
+      write (STDOUT_FILENO, "\e[?7h\e[?1049l\e[?25h",
+             sizeof ("\e[?7h\e[?1049l\e[?25h") - 1);
       c->alt_screen = FALSE;
     }
   if (c->raw_mode)
