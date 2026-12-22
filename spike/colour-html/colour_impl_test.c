@@ -1458,6 +1458,26 @@ main (int argc, char **argv)
     CURSOR_CASE2 ("alt-a11y-input-row", "INPUTA");
     vte_terminal_feed (t5, "\x1b[?1049l", -1);
     pump ();
+    /* wrapped lines: visual rows vs a11y text lines */
+    vte_terminal_reset (t5, TRUE, TRUE);
+    pump ();
+    for (i = 0; i < 10; i++)
+      vte_terminal_feed (t5, "WRAP-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                             "\r\n", -1);
+    vte_terminal_feed (t5, "PROMPTW$ ", -1);
+    A11Y_PROBE ("wrapped-lines");
+    CURSOR_CASE2 ("wrapped-lines", "PROMPTW$");
+    /* unicode before cursor: caret offset units */
+    vte_terminal_feed (t5, "\r\n\xe4\xb8\xad\xe6\x96\x87\xe4\xb8\xad"
+                           "\xe6\x96\x87 PROMPTU$ ", -1);
+    A11Y_PROBE ("unicode-prompt");
+    CURSOR_CASE2 ("unicode-prompt", "PROMPTU$");
+    /* hidden cursor */
+    vte_terminal_feed (t5, "\x1b[?25l", -1);
+    A11Y_PROBE ("hidden-cursor");
+    vte_terminal_feed (t5, "\x1b[?25h", -1);
 #undef A11Y_PROBE
 
     gtk_widget_destroy (win5);
