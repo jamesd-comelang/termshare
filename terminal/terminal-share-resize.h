@@ -104,6 +104,54 @@ terminal_share_classify_size_change (gboolean remote_grid_valid,
   return TERMINAL_SHARE_SIZE_LOCAL;
 }
 
+/* Restore maximized/fullscreen state is recorded only the first
+ * time the server unmaximizes/unfullscreens for the remote.
+ * Later sequences the server undoes (menu Fullscreen while
+ * attached, unfullscreen landing maximized) must not overwrite
+ * the original state detach restores (live report 2026-12-22:
+ * fullscreen attach detached to maximized-only). */
+static inline gboolean
+terminal_share_should_record_restore_state (
+    gboolean unmaximized_for_remote)
+{
+  return !unmaximized_for_remote;
+}
+
+/* While attached and settled, a maximize/fullscreen state change
+ * that moves the grid off the remote target is undone: the
+ * remote target wins while attached, the original restore state
+ * is preserved.  A plain local drag (no state change) after
+ * settle is still a local resize and wins. */
+static inline gboolean
+terminal_share_should_defend_remote_target (
+    gboolean local_resized,
+    gboolean remote_grid_valid,
+    gboolean maximized_or_fullscreen,
+    glong cur_cols, glong cur_rows,
+    glong target_cols, glong target_rows)
+{
+  return !local_resized && remote_grid_valid
+         && maximized_or_fullscreen
+         && (cur_cols != target_cols || cur_rows != target_rows);
+}
+
+/* Target window pixel size from the current window pixel size
+ * plus the cell delta.  Recomputing from preferred chrome size
+ * can round a row high after unfullscreen (chrome/csd estimates
+ * taken while decorations were absent landed 190x43 for a
+ * 190x42 target, live 2026-12-22); the incremental form is
+ * exact while chrome is unchanged, and each retry re-derives it
+ * from the observed landing size, so it self-corrects. */
+static inline gint
+terminal_share_target_pixel_size (gint window_px,
+                                  glong char_px,
+                                  glong cur_cells,
+                                  glong target_cells)
+{
+  gint px = window_px + (gint) (char_px * (target_cells - cur_cells));
+  return px < 1 ? 1 : px;
+}
+
 G_END_DECLS
 
 #endif /* TERMINAL_SHARE_RESIZE_H */

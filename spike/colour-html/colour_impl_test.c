@@ -1678,6 +1678,39 @@ main (int argc, char **argv)
                  t0, deadline, hard) == deadline,
              "resize: extension never shrinks deadline");
     }
+    /* Fullscreen attach (live 2026-12-22): host fullscreen
+     * 190x53, target 190x42, landings 190x43 and 190x49,
+     * detach ended maximized 190x49 not fullscreen. */
+    check (terminal_share_should_record_restore_state (FALSE),
+           "resize: restore state recorded first unmaximize");
+    check (!terminal_share_should_record_restore_state (TRUE),
+           "resize: restore state never re-recorded");
+    check (terminal_share_should_defend_remote_target (
+               FALSE, TRUE, TRUE, 190, 53, 190, 42),
+           "resize: menu fullscreen while attached defended");
+    check (terminal_share_should_defend_remote_target (
+               FALSE, TRUE, TRUE, 190, 49, 190, 42),
+           "resize: maximize while attached defended");
+    check (!terminal_share_should_defend_remote_target (
+               FALSE, TRUE, TRUE, 190, 42, 190, 42),
+           "resize: maximized at target left alone");
+    check (!terminal_share_should_defend_remote_target (
+               FALSE, TRUE, FALSE, 190, 49, 190, 42),
+           "resize: plain local drag not defended");
+    check (!terminal_share_should_defend_remote_target (
+               TRUE, TRUE, TRUE, 190, 53, 190, 42),
+           "resize: after local resize, no defend");
+    /* Incremental pixel size: 43-row landing, char height 20,
+     * window 1000px -> exactly one row less for 42. */
+    check (terminal_share_target_pixel_size (1000, 20, 43, 42)
+               == 980,
+           "resize: incremental px corrects 43 -> 42 rows");
+    check (terminal_share_target_pixel_size (1000, 20, 49, 42)
+               == 860,
+           "resize: incremental px 49 -> 42 rows");
+    check (terminal_share_target_pixel_size (1000, 9, 80, 190)
+               == 1990,
+           "resize: incremental px 80 -> 190 cols");
   }
 
   printf ("COLOUR IMPL TEST RESULT: %s (%d failures, %d notes)\n",

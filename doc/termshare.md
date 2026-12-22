@@ -125,10 +125,21 @@ resize" halfway.  `TERMSHARE_DEBUG=1` logs the computed
 pixel size, window position/allocation, work area and each
 retry outcome to `~/.cache/termshare/resize.log`. On
 disconnect, the host grid is restored to its pre-attach size and
-the window is re-maximized if the server unmaximized it, unless
-the host user resized locally while the remote was attached
-(after the remote resize settled), in which case their resize
-wins and no restore happens. If the host
+the window is re-maximized/re-fullscreened if the server
+unmaximized it (maximize first, fullscreen last; only states
+originally present), unless the host user resized locally
+while the remote was attached (after the remote resize
+settled), in which case their resize wins and no restore
+happens. The restore state is recorded only the first time
+the server unmaximizes for the remote. Maximizing or
+fullscreening the host window while attached (including the
+remote menu's Fullscreen item) does not stick: the remote
+target wins while attached, the server undoes the state
+change, and detach still returns to the original pre-attach
+state. Unfullscreen landing maximized is unmaximized again,
+and the window pixel size is derived incrementally from the
+observed landing geometry, so landings a row off target
+self-correct on retry. If the host
 user enlarges the grid beyond the remote terminal while attached,
 the client crops to its own size from the top: the bottom lines
 (prompt and latest output) stay visible and the top lines scroll

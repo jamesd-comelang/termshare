@@ -195,6 +195,8 @@ static void share_server_schedule_snapshot (TerminalShareServer *server);
 static void share_server_set_client_connected (TerminalShareServer *server,
                                                gboolean connected);
 static void share_server_retry_remote_grid_size (TerminalShareServer *server);
+static void share_server_defend_remote_target (TerminalShareServer *server,
+                                               const gchar *reason);
 static void share_server_schedule_remote_retry (TerminalShareServer *server);
 
 
@@ -676,10 +678,17 @@ share_server_force_target_geometry (TerminalShareServer *server,
     chrome_w = 0;
   if (chrome_h < 0)
     chrome_h = 0;
-  est_w = chrome_w + xpad
-          + (gint) (char_width * server->remote_grid_cols);
-  est_h = chrome_h + ypad
-          + (gint) (char_height * server->remote_grid_rows);
+  /* Incremental pixel size: current window size plus the cell
+   * delta.  The chrome-recomputed size can round a row high
+   * after unfullscreen (estimates taken while decorations were
+   * absent), landing 190x43 for a 190x42 target and repeating
+   * the same wrong request every retry (live 2026-12-22).
+   * Incremental re-derives from the observed landing size, so
+   * a 43-row landing requests exactly one char_height less. */
+  est_w = terminal_share_target_pixel_size (
+      win_w, char_width, cur_cols, server->remote_grid_cols);
+  est_h = terminal_share_target_pixel_size (
+      win_h, char_height, cur_rows, server->remote_grid_rows);
 
   display = gtk_widget_get_display (GTK_WIDGET (window));
   if (display != NULL)
@@ -731,6 +740,15 @@ share_server_force_target_geometry (TerminalShareServer *server,
   terminal_screen_force_resize_window (server->attached_screen, window,
                                        server->remote_grid_cols,
                                        server->remote_grid_rows);
+  /* Last resize wins: the incremental size above, exact from
+   * the observed landing geometry. */
+  share_debug_log ("force-geometry %s: gtk_window_resize %dx%d "
+                   "(incremental from %dx%d cur %ldx%ld target "
+                   "%ldx%ld chrome_est %dx%d)",
+                   reason, est_w, est_h, win_w, win_h,
+                   cur_cols, cur_rows, server->remote_grid_cols,
+                   server->remote_grid_rows, chrome_w, chrome_h);
+  gtk_window_resize (window, est_w, est_h);
 }
 
 /* Re-apply the remote target grid size while a server-initiated
@@ -769,12 +787,38 @@ share_server_retry_remote_grid_size (TerminalShareServer *server)
     }
   if (share_window_maximized_or_fullscreen (server->attached_window))
     {
-      /* Still maximized: set_size would be dropped.  The
-       * window-state event should restart us, but do not rely
-       * on it alone -- poll until the state clears or the
-       * settle deadline passes. */
-      share_debug_log ("retry: still maximized/fullscreen, polling");
+      /* Still maximized/fullscreen: set_size would be dropped.
+       * Unfullscreen can land maximized (190x49 for a 190x42
+       * target, live 2026-12-22) and nothing unmaximized
+       * again, so the grid stayed there; polling alone also
+       * let the settle deadline expire.  Actively undo the
+       * state again (restore flags are NOT re-recorded: the
+       * original pre-attach state is what detach restores),
+       * extend the deadline, and poll for the state to clear. */
+      glong cur_cols, cur_rows;
+      terminal_screen_get_size (server->attached_screen,
+                                &cur_cols, &cur_rows);
+      server->remote_resize_deadline_us =
+          terminal_share_extend_settle_deadline (
+              g_get_monotonic_time (),
+              server->remote_resize_deadline_us,
+              server->remote_resize_hard_deadline_us);
+      share_debug_log ("retry: still maximized/fullscreen cur "
+                       "%ldx%ld target %ldx%ld, unfullscreen/"
+                       "unmaximize again, restore flags preserved "
+                       "(maximized=%d fullscreen=%d) "
+                       "deadline_in_ms=%lld",
+                       cur_cols, cur_rows, server->remote_grid_cols,
+                       server->remote_grid_rows,
+                       server->restore_maximized,
+                       server->restore_fullscreen,
+                       (long long) ((server->remote_resize_deadline_us
+                                      - g_get_monotonic_time ())
+                                     / 1000));
+      gtk_window_unfullscreen (GTK_WINDOW (server->attached_window));
+      gtk_window_unmaximize (GTK_WINDOW (server->attached_window));
       share_server_schedule_remote_retry (server);
+      share_server_schedule_snapshot (server);
       return;
     }
 
@@ -883,12 +927,28 @@ share_server_apply_remote_grid_size (TerminalShareServer *server,
     {
       GdkWindow *gdk_window =
           gtk_widget_get_window (GTK_WIDGET (server->attached_window));
-      server->restore_maximized =
-          gtk_window_is_maximized (GTK_WINDOW (server->attached_window));
-      server->restore_fullscreen =
-          gdk_window != NULL
-          && (gdk_window_get_state (gdk_window)
-              & GDK_WINDOW_STATE_FULLSCREEN) != 0;
+      if (terminal_share_should_record_restore_state (
+              server->unmaximized_for_remote))
+        {
+          server->restore_maximized =
+              gtk_window_is_maximized (
+                  GTK_WINDOW (server->attached_window));
+          server->restore_fullscreen =
+              gdk_window != NULL
+              && (gdk_window_get_state (gdk_window)
+                  & GDK_WINDOW_STATE_FULLSCREEN) != 0;
+          share_debug_log ("restore state recorded (first "
+                           "unmaximize): restore_maximized=%d "
+                           "restore_fullscreen=%d",
+                           server->restore_maximized,
+                           server->restore_fullscreen);
+        }
+      else
+        share_debug_log ("restore state preserved (not "
+                         "re-recorded): restore_maximized=%d "
+                         "restore_fullscreen=%d",
+                         server->restore_maximized,
+                         server->restore_fullscreen);
       share_debug_log ("unmaximizing for remote (restore_maximized=%d "
                        "restore_fullscreen=%d)",
                        server->restore_maximized,
@@ -915,6 +975,46 @@ share_server_apply_remote_grid_size (TerminalShareServer *server,
   share_server_schedule_snapshot (server);
 }
 
+/* Settled while attached, then the window is maximized or
+ * fullscreened (remote menu Fullscreen, host F11): the size
+ * rule says the remote target wins while attached, so undo the
+ * state change and re-apply the target.  The original restore
+ * state is preserved (apply records it only the first time),
+ * so detach still returns to the pre-attach state, not to
+ * fullscreen.  A plain local drag after settle is not a state
+ * change and still wins as a local resize. */
+static void
+share_server_defend_remote_target (TerminalShareServer *server,
+                                   const gchar *reason)
+{
+  glong cur_cols, cur_rows;
+
+  if (server->attached_window == NULL
+      || server->attached_screen == NULL
+      || server->pending_remote_resize)
+    return;
+  terminal_screen_get_size (server->attached_screen,
+                            &cur_cols, &cur_rows);
+  if (!terminal_share_should_defend_remote_target (
+          server->local_resized, server->remote_grid_valid,
+          share_window_maximized_or_fullscreen (
+              server->attached_window),
+          cur_cols, cur_rows,
+          server->remote_grid_cols, server->remote_grid_rows))
+    return;
+  share_debug_log ("defend target (%s): cur %ldx%ld target %ldx%ld "
+                   "maximized/fullscreen while attached, undoing; "
+                   "restore flags preserved (maximized=%d "
+                   "fullscreen=%d)",
+                   reason, cur_cols, cur_rows,
+                   server->remote_grid_cols, server->remote_grid_rows,
+                   server->restore_maximized,
+                   server->restore_fullscreen);
+  share_server_apply_remote_grid_size (server,
+                                       server->remote_grid_cols,
+                                       server->remote_grid_rows);
+}
+
 /* A maximized/fullscreen window whose grid has grown past the
  * recorded ceiling (geometry was still in flight at attach, so
  * pre_attach was recorded small) must not stay capped small:
@@ -934,6 +1034,13 @@ share_server_raise_attach_max_if_maximized (TerminalShareServer *server,
       || server->attached_screen == NULL
       || server->local_resized
       || !share_window_maximized_or_fullscreen (server->attached_window))
+    return;
+  /* Only for geometry still in flight at attach (pending, or
+   * before the first RESIZE).  Settled, a fullscreen grid past
+   * the ceiling is a state change to undo (defend path), not a
+   * new ceiling: raising it would let a later RESIZE target
+   * exceed the original host maximum. */
+  if (!server->pending_remote_resize && server->remote_grid_valid)
     return;
   terminal_screen_get_size (server->attached_screen,
                             &cur_cols, &cur_rows);
@@ -975,13 +1082,22 @@ share_window_state_cb (GtkWidget *widget,
                      && share_window_maximized_or_fullscreen (
                           server->attached_window));
   share_server_raise_attach_max_if_maximized (server, TRUE);
+  share_server_defend_remote_target (server, "window-state");
   if (server->attached_window == NULL
       || server->attached_screen == NULL
       || !server->remote_grid_valid
       || !server->pending_remote_resize
-      || server->local_resized
-      || share_window_maximized_or_fullscreen (server->attached_window))
+      || server->local_resized)
     return FALSE;
+  if (share_window_maximized_or_fullscreen (server->attached_window))
+    {
+      /* Unfullscreen landed maximized, or the state has not
+       * cleared yet: retry unmaximizes again and extends the
+       * deadline instead of waiting for a clear that the
+       * maximized landing will never produce. */
+      share_server_retry_remote_grid_size (server);
+      return FALSE;
+    }
 
   /* The WM cleared maximized/fullscreen: the unmaximize geometry
    * may still be in flight, so restart the settle window and
@@ -1013,6 +1129,7 @@ share_window_allocate_cb (GtkWidget *widget,
    * set_size now that the WM geometry is in, instead of
    * leaving the host at the intermediate size. */
   share_server_raise_attach_max_if_maximized (user_data, TRUE);
+  share_server_defend_remote_target (user_data, "allocate");
   share_server_retry_remote_grid_size (user_data);
 }
 
@@ -1288,16 +1405,25 @@ share_server_detach_session (TerminalShareServer *server,
           /* Re-maximize/fullscreen only: maximized geometry
            * defines the grid, and a set_size to the pre-attach
            * grid first issues a gtk_window_resize that can race
-           * and override the maximize request in the WM. */
-          if (server->restore_fullscreen)
-            {
-              share_debug_log ("restore: gtk_window_fullscreen");
-              gtk_window_fullscreen (GTK_WINDOW (window));
-            }
+           * and override the maximize request in the WM.
+           * Maximize first, fullscreen last: fullscreen-then-
+           * maximize ended maximized-only at 190x49 instead of
+           * fullscreen 190x53 (live 2026-12-22).  Only states
+           * originally present are restored. */
+          share_debug_log ("restore: flags maximized=%d "
+                           "fullscreen=%d (maximize first, "
+                           "fullscreen last)",
+                           server->restore_maximized,
+                           server->restore_fullscreen);
           if (server->restore_maximized)
             {
               share_debug_log ("restore: gtk_window_maximize");
               gtk_window_maximize (GTK_WINDOW (window));
+            }
+          if (server->restore_fullscreen)
+            {
+              share_debug_log ("restore: gtk_window_fullscreen");
+              gtk_window_fullscreen (GTK_WINDOW (window));
             }
         }
       else if (cols != server->pre_attach_cols
