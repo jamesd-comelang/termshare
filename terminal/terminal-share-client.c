@@ -143,6 +143,14 @@ typedef struct
   gsize pending_len;
   glong client_cols;
   glong client_rows;
+  /* Size override (--size COLSxROWS / TERMSHARE_SIZE): some
+   * consoles report a lying pty size (web SSH console: 80x23
+   * default in a much larger visual area, live 2026-12-22).
+   * When set, it replaces the ioctl size for RESIZE and for
+   * rendering dimensions.  Rendering beyond the real pty
+   * cells may wrap/clip in that console; user's choice. */
+  glong override_cols;
+  glong override_rows;
   gchar *exit_message;
   int exit_code;
 } Client;
@@ -159,9 +167,33 @@ static void client_send_resize (Client *c);
 /* ------------------------------------------------------------------ */
 
 static gboolean
+client_parse_size (const gchar *text, glong *cols, glong *rows)
+{
+  gchar *end = NULL;
+  long c, r;
+  if (text == NULL)
+    return FALSE;
+  c = strtol (text, &end, 10);
+  if (end == text || (*end != 'x' && *end != 'X'))
+    return FALSE;
+  r = strtol (end + 1, &end, 10);
+  if (*end != '\0' || c < 1 || r <= TERMSHARE_CHROME_ROWS)
+    return FALSE;
+  *cols = c;
+  *rows = r;
+  return TRUE;
+}
+
+static gboolean
 client_get_size (Client *c)
 {
   struct winsize ws;
+  if (c->override_cols > 0 && c->override_rows > 0)
+    {
+      c->client_cols = c->override_cols;
+      c->client_rows = c->override_rows;
+      return TRUE;
+    }
   int fd = isatty (STDIN_FILENO) ? STDIN_FILENO : STDOUT_FILENO;
   if (ioctl (fd, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 || ws.ws_row == 0)
     return FALSE;
@@ -1701,6 +1733,10 @@ client_send_resize (Client *c)
   gchar *text;
   if (c->writer == NULL || !client_get_size (c))
     return;
+  if (g_getenv ("TERMSHARE_DEBUG") != NULL)
+    g_printerr ("termshare-client: RESIZE %ldx%ld%s\n",
+                c->client_cols, c->client_rows,
+                c->override_cols > 0 ? " (override)" : "");
   text = g_strdup_printf ("RESIZE %ld %ld\n", c->client_cols,
                           c->client_rows);
   terminal_share_frame_writer_queue_text (c->writer, text);
@@ -2521,19 +2557,72 @@ main (int argc, char **argv)
   c.exit_code = 0;
 
   /* No arguments means: show the numbered session list and wait
-   * for the user to pick one (the same as "attach" with no id). */
-  if (argc >= 2 && g_strcmp0 (argv[1], "list") != 0
-      && g_strcmp0 (argv[1], "attach") != 0)
-    {
-      g_printerr ("Usage: %s [list | attach [window-id]]\n", argv[0]);
-      return 2;
-    }
-  c.list_mode = (argc >= 2 && g_strcmp0 (argv[1], "list") == 0);
-  if (!c.list_mode && argc >= 3)
-    {
-      c.target_window_id = (guint) atoi (argv[2]);
-      c.target_set = TRUE;
-    }
+   * for the user to pick one (the same as "attach" with no id).
+   * --size COLSxROWS (or TERMSHARE_SIZE=COLSxROWS) overrides the
+   * reported terminal size, for consoles whose pty size lies
+   * about the visual area. */
+  {
+    const gchar *positional[2] = { NULL, NULL };
+    int n_positional = 0;
+    int i;
+    const gchar *env_size = g_getenv ("TERMSHARE_SIZE");
+    if (env_size != NULL
+        && !client_parse_size (env_size, &c.override_cols,
+                               &c.override_rows))
+      {
+        g_printerr ("termshare-client: bad TERMSHARE_SIZE '%s' "
+                    "(want COLSxROWS, rows > %d)\n",
+                    env_size, TERMSHARE_CHROME_ROWS);
+        return 2;
+      }
+    for (i = 1; i < argc; i++)
+      {
+        if (g_strcmp0 (argv[i], "--size") == 0)
+          {
+            if (i + 1 >= argc
+                || !client_parse_size (argv[i + 1], &c.override_cols,
+                                       &c.override_rows))
+              {
+                g_printerr ("Usage: %s [list | attach [window-id]] "
+                            "[--size COLSxROWS]\n", argv[0]);
+                return 2;
+              }
+            i++;
+          }
+        else if (g_str_has_prefix (argv[i], "--size="))
+          {
+            if (!client_parse_size (argv[i] + 7, &c.override_cols,
+                                    &c.override_rows))
+              {
+                g_printerr ("Usage: %s [list | attach [window-id]] "
+                            "[--size COLSxROWS]\n", argv[0]);
+                return 2;
+              }
+          }
+        else if (n_positional < 2)
+          positional[n_positional++] = argv[i];
+        else
+          {
+            g_printerr ("Usage: %s [list | attach [window-id]] "
+                        "[--size COLSxROWS]\n", argv[0]);
+            return 2;
+          }
+      }
+    if (n_positional >= 1 && g_strcmp0 (positional[0], "list") != 0
+        && g_strcmp0 (positional[0], "attach") != 0)
+      {
+        g_printerr ("Usage: %s [list | attach [window-id]] "
+                    "[--size COLSxROWS]\n", argv[0]);
+        return 2;
+      }
+    c.list_mode = (n_positional >= 1
+                   && g_strcmp0 (positional[0], "list") == 0);
+    if (!c.list_mode && n_positional >= 2)
+      {
+        c.target_window_id = (guint) atoi (positional[1]);
+        c.target_set = TRUE;
+      }
+  }
 
   if (!c.list_mode && !client_get_size (&c))
     {

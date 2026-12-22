@@ -123,6 +123,17 @@ the client crops to its own size from the top: the bottom lines
 (prompt and latest output) stay visible and the top lines scroll
 off. That is a host-owner override, not a remote resize.
 
+Some consoles report a pty size that lies about the visual area
+(a web SSH console reported 80x23 in a much larger area, so the
+host faithfully shrank to 80x20).  `termshare-client --size
+COLSxROWS` (or `TERMSHARE_SIZE=COLSxROWS`) overrides the reported
+size for both the `RESIZE` sent to the host and the client's
+rendering dimensions.  Rendering beyond the real pty cells may
+wrap or clip in that console; that is the user's choice.
+`TERMSHARE_DEBUG=1` in the host environment logs the
+resize/restore chain to `~/.cache/termshare/resize.log`; in the
+client it prints each sent `RESIZE` to stderr.
+
 ## Protocol
 
 See `terminal/terminal-share-protocol.h` for the full frame list.
