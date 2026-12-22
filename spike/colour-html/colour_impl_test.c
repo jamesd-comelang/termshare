@@ -1118,6 +1118,123 @@ main (int argc, char **argv)
 #undef CURSOR_CASE
   }
 
+  /* Flood-then-colour (2026-12-22: after `find` flood with client
+   * attached, colour missing afterwards on 22.04).  Small
+   * scrollback so the ring FILLS and wraps during the flood --
+   * the earlier flood case used scrollback 20000 and never
+   * filled it.  Snapshots during the flood like the server's
+   * 20 ms coalesced snapshots, then coloured prompt + ls at the
+   * bottom; colour must survive. */
+  {
+    GtkWidget *win5 = gtk_window_new (GTK_WINDOW_TOPLEVEL);
+    GtkWidget *tw5 = vte_terminal_new ();
+    VteTerminal *t5 = VTE_TERMINAL (tw5);
+    TerminalShareColourRow *snap5 = NULL;
+    const TerminalShareColourRow *r;
+    GtkAdjustment *a5;
+    glong fv5, col5 = -1, abs5 = -1;
+    int i;
+
+    vte_terminal_set_size (t5, 40, 12);
+    vte_terminal_set_scrollback_lines (t5, 1000);
+    gtk_container_add (GTK_CONTAINER (win5), tw5);
+    gtk_widget_show_all (win5);
+    pump ();
+
+    vte_terminal_feed (t5, "\x1b[1;32muser@host\x1b[0m$ find .\r\n", -1);
+    for (i = 0; i < 3000; i++)
+      {
+        char buf[128];
+        snprintf (buf, sizeof (buf),
+                  "/home/user/projects/find%04d/deep/nested/directory/"
+                  "path/component/file-name-%04d.txt\r\n", i, i);
+        vte_terminal_feed (t5, buf, -1);
+        if (i % 250 == 249)
+          {
+            /* Server-like snapshot mid-flood. */
+            pump ();
+            fv5 = term_first_visible (t5);
+            if (terminal_share_colour_snapshot (t5, fv5, 40, 12, &snap5))
+              {
+                terminal_share_colour_snapshot_free (snap5, 12);
+                snap5 = NULL;
+              }
+          }
+      }
+    vte_terminal_feed (t5, "\x1b[1;32muser@host\x1b[0m:"
+                           "\x1b[1;34m~/proj\x1b[0m$ ls --color\r\n", -1);
+    vte_terminal_feed (t5, "\x1b[34mdir\x1b[0m\t\x1b[32mrun.sh\x1b[0m\t"
+                           "\x1b[31mfile.zip\x1b[0m\r\n", -1);
+    vte_terminal_feed (t5, "\x1b[1;32muser@host\x1b[0m$ ", -1);
+    pump ();
+
+    a5 = gtk_scrollable_get_vadjustment (GTK_SCROLLABLE (t5));
+    vte_terminal_get_cursor_position (t5, &col5, &abs5);
+    fv5 = term_first_visible (t5);
+    printf ("flood-colour: adj value=%.3f lower=%.3f upper=%.3f "
+            "page=%.3f abs_row=%ld col=%ld first_visible=%ld\n",
+            a5 ? gtk_adjustment_get_value (a5) : -1.0,
+            a5 ? gtk_adjustment_get_lower (a5) : -1.0,
+            a5 ? gtk_adjustment_get_upper (a5) : -1.0,
+            a5 ? gtk_adjustment_get_page_size (a5) : -1.0,
+            abs5, col5, fv5);
+    fflush (stdout);
+    if (terminal_share_colour_snapshot (t5, fv5, 40, 12, &snap5))
+      {
+        glong prompt_i = -1;
+        for (i = 0; i < 12; i++)
+          {
+            char label[32];
+            snprintf (label, sizeof (label), "flood-colour row %d", i);
+            print_row (label, &snap5[i]);
+            if (snap5[i].text != NULL
+                && strstr (snap5[i].text, "ls --color") != NULL)
+              prompt_i = i;
+          }
+        /* Diagnostic: which absolute base actually holds the
+         * prompt row?  Probe get_text_range at first_visible+i
+         * and around abs_row. */
+        if (prompt_i >= 0)
+          {
+            glong cand;
+            for (cand = fv5 - 2; cand <= fv5 + 2; cand++)
+              {
+                gchar *dt = vte_terminal_get_text_range (
+                    t5, cand + prompt_i, 0, cand + prompt_i, 40,
+                    NULL, NULL, NULL);
+                printf ("flood-colour diag base=%ld row text=[%s]\n",
+                        cand, dt ? dt : "(NULL)");
+                g_free (dt);
+              }
+            for (cand = abs5 - 13; cand <= abs5; cand++)
+              {
+                gchar *dt = vte_terminal_get_text_range (
+                    t5, cand, 0, cand, 40, NULL, NULL, NULL);
+                if (dt != NULL && strstr (dt, "ls --color") != NULL)
+                  printf ("flood-colour diag prompt at abs row %ld "
+                          "(base %ld)\n", cand, cand - prompt_i);
+                g_free (dt);
+              }
+            fflush (stdout);
+          }
+        r = find_row_text (snap5, 12, "ls --color");
+        check (r != NULL && run_fg_dominant (r, 'g'),
+               "flood-colour: prompt green fg kept after flood");
+        r = find_row_text (snap5, 12, "run.sh");
+        check (r != NULL && run_fg_dominant (r, 'g'),
+               "flood-colour: ls run.sh green fg kept after flood");
+        r = find_row_text (snap5, 12, "file.zip");
+        check (r != NULL && run_fg_dominant (r, 'r'),
+               "flood-colour: ls file.zip red fg kept after flood");
+        terminal_share_colour_snapshot_free (snap5, 12);
+        snap5 = NULL;
+      }
+    else
+      check (0, "flood-colour snapshot returned TRUE");
+    gtk_widget_destroy (win5);
+    pump ();
+  }
+
   printf ("COLOUR IMPL TEST RESULT: %s (%d failures, %d notes)\n",
           failures == 0 ? "PASS" : "FAIL", failures, notes);
   return failures == 0 ? 0 : 1;
