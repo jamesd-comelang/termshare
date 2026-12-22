@@ -1270,6 +1270,55 @@ main (int argc, char **argv)
     pump ();
     CURSOR_CASE2 ("large-scrollback-shrink-cols", "PROMPTJ$");
 
+    /* K: scrollback cap trimming desync (2026-12-22 evidence:
+     * large-scrollback abs_row=10184, upper=10000, raw_row=208,
+     * clamp to bottom row coincidentally correct; a set_size call
+     * renumbered abs_row to 9999).  Cursor above bottom and
+     * alt-screen input row are where clamp lands wrong. */
+    vte_terminal_set_size (t5, 80, 24);
+    pump ();
+    CURSOR_CASE2 ("full-scrollback-bottom", "PROMPTJ$");
+    vte_terminal_feed (t5, "\x1b[8A", -1); /* cursor 8 above bottom */
+    CURSOR_CASE2 ("full-scrollback-cursor-up-8", "PROMPTJ$");
+    vte_terminal_feed (t5, "\x1b[8B", -1);
+    vte_terminal_set_size (t5, 80, 24); /* same size: realign? */
+    pump ();
+    CURSOR_CASE2 ("full-scrollback-set-size-same", "PROMPTJ$");
+    for (i = 0; i < 100; i++)
+      {
+        char buf[32];
+        snprintf (buf, sizeof (buf), "MORE%03d\r\n", i);
+        vte_terminal_feed (t5, buf, -1);
+      }
+    vte_terminal_feed (t5, "PROMPTK$ ", -1);
+    CURSOR_CASE2 ("full-scrollback-more-output", "PROMPTK$");
+
+    /* L: alt screen over full scrollback, cursor on input row
+     * rows-2 (Claude console shape: input second from bottom,
+     * status row below). */
+    vte_terminal_feed (t5, "\x1b[?1049h", -1);
+    vte_terminal_feed (t5, "\x1b[23;1H> INPUT", -1);
+    vte_terminal_feed (t5, "\x1b[24;1HSTATUS", -1);
+    vte_terminal_feed (t5, "\x1b[23;3H", -1);
+    CURSOR_CASE2 ("alt-full-scrollback-input-row", "INPUT");
+    vte_terminal_set_size (t5, 80, 24);
+    pump ();
+    CURSOR_CASE2 ("alt-set-size-same", "INPUT");
+    vte_terminal_feed (t5, "\x1b[?1049l", -1);
+    CURSOR_CASE2 ("alt-exit-full-scrollback", "PROMPTK$");
+
+    /* M: actual allocation resize (window resize, as host window
+     * resize on attach/zoom does), shrink rows 24 -> 12. */
+    {
+      glong cw = vte_terminal_get_char_width (t5);
+      glong ch = vte_terminal_get_char_height (t5);
+      printf ("cursor2-case char-size: %ldx%ld\n", cw, ch);
+      if (cw > 0 && ch > 0)
+        gtk_window_resize (GTK_WINDOW (win5), 80 * cw, 12 * ch);
+    }
+    pump ();
+    CURSOR_CASE2 ("window-resize-rows-12", "PROMPTK$");
+
     gtk_widget_destroy (win5);
     pump ();
 #undef CURSOR_CASE2
