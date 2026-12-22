@@ -1127,19 +1127,18 @@ colour_plain_row_simple (const gchar *text)
   return any;
 }
 
-static glong
-colour_attributes_base (VteTerminal *terminal,
-                        glong first_visible,
-                        glong cols,
-                        glong rows,
-                        TerminalShareColourRow *out_rows)
+/* Pick probe rows for base validation: prefer simple ASCII rows;
+ * fall back to any non-empty row when the screen has none.  One
+ * simple row only: probe with it alone (second_i stays -1) rather
+ * than letting an exotic second row veto the correct base. */
+static void
+colour_probe_rows (glong rows, TerminalShareColourRow *out_rows,
+                   glong *probe_i_out, glong *second_i_out)
 {
   glong probe_i = -1, second_i = -1;
-  glong i, base;
+  glong i;
   int pass;
 
-  /* Prefer simple ASCII probe rows; fall back to any non-empty
-   * row when the screen has none. */
   for (pass = 0; pass < 2 && probe_i < 0; pass++)
     {
       for (i = 0; i < rows; i++)
@@ -1157,10 +1156,90 @@ colour_attributes_base (VteTerminal *terminal,
               break;
             }
         }
-      /* One simple row only: probe with it alone (second_i stays
-       * -1) rather than letting an exotic second row veto the
-       * correct base. */
     }
+  *probe_i_out = probe_i;
+  *second_i_out = second_i;
+}
+
+/* Effective absolute base of the visible rows.
+ *
+ * first_visible comes from the scroll adjustment value.  That
+ * value caps at the scrollback size: once the ring fills (a
+ * `find` flood), adjustment value/upper stop growing while VTE's
+ * absolute row numbering -- what get_text_range and
+ * get_cursor_position use -- keeps counting.  Reproduced in CI
+ * 2026-12-22, both backends: scrollback 1000, adjustment
+ * value=988 upper=1000 page=12, cursor abs_row=9003, true base
+ * 8992.  Probing near 988 fetches empty rows, every row then
+ * mismatches, and the whole screen falls back to default runs
+ * (host background correct via apply_defaults, all foreground
+ * colour gone -- the reported signature).
+ *
+ * The cursor's absolute row anchors the true base: the cursor is
+ * on some visible row when the view is at the bottom, so the
+ * base lies in [abs_row-rows+1, abs_row].  Scrolled up by d rows
+ * (adjustment max minus value) shifts that window down by d.
+ * O(rows) candidates, each validated against probe rows; fetches
+ * stay within rows of abs_row, never an unbounded scan.  When
+ * first_visible already validates (ring not full, the common
+ * case) or nothing validates (alt screen, where abs_row counts
+ * the normal screen), first_visible is returned unchanged and
+ * the backends' own fallbacks decide. */
+static glong
+colour_effective_base (VteTerminal *terminal,
+                       glong first_visible,
+                       glong cols,
+                       glong rows,
+                       TerminalShareColourRow *out_rows)
+{
+  glong probe_i, second_i;
+  glong col = -1, abs_row = -1;
+  glong scrolled_up = 0;
+  glong base;
+  GtkAdjustment *adj;
+
+  colour_probe_rows (rows, out_rows, &probe_i, &second_i);
+  if (probe_i < 0)
+    return first_visible;
+  if (colour_base_validates (terminal, first_visible, cols,
+                             probe_i, second_i, out_rows))
+    return first_visible;
+
+  vte_terminal_get_cursor_position (terminal, &col, &abs_row);
+  if (abs_row < 0)
+    return first_visible;
+  adj = gtk_scrollable_get_vadjustment (GTK_SCROLLABLE (terminal));
+  if (adj != NULL)
+    {
+      glong max_value = (glong) (gtk_adjustment_get_upper (adj)
+                                 - gtk_adjustment_get_page_size (adj));
+      scrolled_up = max_value - (glong) gtk_adjustment_get_value (adj);
+      if (scrolled_up < 0)
+        scrolled_up = 0;
+    }
+  for (base = abs_row - rows + 1 - scrolled_up;
+       base <= abs_row - scrolled_up; base++)
+    {
+      if (base < 0 || base == first_visible)
+        continue;
+      if (colour_base_validates (terminal, base, cols,
+                                 probe_i, second_i, out_rows))
+        return base;
+    }
+  return first_visible;
+}
+
+static glong
+colour_attributes_base (VteTerminal *terminal,
+                        glong first_visible,
+                        glong cols,
+                        glong rows,
+                        TerminalShareColourRow *out_rows)
+{
+  glong probe_i = -1, second_i = -1;
+  glong base;
+
+  colour_probe_rows (rows, out_rows, &probe_i, &second_i);
   if (probe_i < 0)
     {
       /* Nothing to probe with (blank screen): normal base, and
@@ -1388,6 +1467,13 @@ terminal_share_colour_snapshot (VteTerminal *terminal,
   for (i = 0; i < rows; i++)
     out_rows[i].text = plain_lines[i];
   g_free (plain_lines);
+
+  /* After the scrollback ring fills, first_visible (adjustment
+   * value) no longer names the visible rows in absolute terms;
+   * re-anchor on the cursor's absolute row.  No-op when
+   * first_visible already validates. */
+  first_visible = colour_effective_base (terminal, first_visible,
+                                         cols, rows, out_rows);
 
   if (colour_backend == TERMSHARE_COLOUR_BACKEND_HTML)
     {
