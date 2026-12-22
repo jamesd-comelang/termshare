@@ -134,6 +134,41 @@ void
 terminal_share_colour_snapshot_free (TerminalShareColourRow *rows,
                                      glong n_rows);
 
+/* Visible cursor row (0-based) for the snapshot grid, or a value
+ * outside [0, rows) when the cursor is not in the visible view
+ * (host scrolled up: returns rows, client hides the cursor).
+ *
+ * This does NOT use vte_terminal_get_cursor_position()'s absolute
+ * row minus the adjustment value: that conversion desyncs once
+ * the scrollback cap trims old lines (absolute row keeps counting,
+ * adjustment upper/value stay capped -- measured abs_row=10184 vs
+ * upper=10000, raw row 208 on a 24-row grid) and in the alternate
+ * screen (abs_row carries an arbitrary ring-buffer base --
+ * measured 46/65/197 for input rows 22/5/21).  Clamping that raw
+ * value into the grid put the remote cursor on the bottom row:
+ * one line below a TUI input row, or far below a shell prompt
+ * with blank rows under it.  A window resize renumbers the
+ * absolute row, which is why a manual zoom appeared to fix it.
+ *
+ * Instead this reads the ATK text caret: VTE's accessible text is
+ * the visible rows (soft-wrapped lines joined, like the plain
+ * text API) and the caret offset is the cursor position in
+ * characters.  Chunking the text before the caret into visual
+ * rows of cols cells (same cell counting as the plain-lines
+ * chunking) gives the true visible row in every state measured
+ * on VTE 0.68 and 0.76: normal bottom, cursor moved up,
+ * scrolled-up view (caret at end of visible text with the view
+ * not at the bottom: row == rows, hidden),
+ * alt screen, wrapped lines, unicode, hidden cursor.
+ *
+ * fallback_row is the caller's old clamped derivation, returned
+ * only when ATK text is unavailable. */
+glong
+terminal_share_cursor_visible_row (VteTerminal *terminal,
+                                   glong cols,
+                                   glong rows,
+                                   glong fallback_row);
+
 /* Deterministic runs -> SGR conversion.  The result always starts
  * with \e[0m and ends with \e[0m, so SGR state can never leak into
  * the next row on the remote terminal, even if the client truncates

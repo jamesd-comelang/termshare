@@ -142,12 +142,15 @@ signals the host PTY.
   Colour for existing tabs needs a different capture path (see the
   Phase 4 research item in the plan); it is not a matter of adding
   an SGR pass to this code.
-- **Cursor row conversion is unverified on a real VTE build.** VTE
-  reports an absolute cursor row, and the server converts it with
-  the scrollable adjustment's value as the first visible row. That
-  conversion, and the exact `get_text` behaviour for soft-wrapped
-  lines and the alternate screen, must be checked against a real
-  termshare build before this is called working.
+- **Cursor row** is derived from VTE's ATK text caret over the
+  visible text, chunked into visual rows. The obvious conversion
+  (absolute cursor row minus adjustment value) desyncs once the
+  scrollback cap trims old lines and in the alternate screen,
+  where the absolute row carries an arbitrary ring-buffer base;
+  clamping it put the remote cursor on the bottom row (below a
+  TUI input row, or far below a shell prompt). When the host view
+  is scrolled up, the server sends cursor-row == rows and the
+  client hides the cursor instead of clamping it into view.
 - **Build status:** `termshare-client` plus the shared protocol code
   compile cleanly with `-Wall -Wextra` and were tested against a
   mock server (list, attach, SYNC, row UPDATE, RESIZE, Ctrl+]

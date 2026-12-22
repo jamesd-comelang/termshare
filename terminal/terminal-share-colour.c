@@ -159,6 +159,91 @@ colour_char_width (gunichar ch)
   return g_unichar_iswide (ch) ? 2 : 1;
 }
 
+glong
+terminal_share_cursor_visible_row (VteTerminal *terminal,
+                                   glong cols,
+                                   glong rows,
+                                   glong fallback_row)
+{
+  AtkObject *accessible;
+  gchar *text;
+  gint caret;
+  const gchar *p;
+  glong row = 0, col = 0, chars = 0, text_chars = 0;
+
+  if (terminal == NULL || cols < 1 || rows < 1)
+    return fallback_row;
+  accessible = gtk_widget_get_accessible (GTK_WIDGET (terminal));
+  if (accessible == NULL || !ATK_IS_TEXT (accessible))
+    return fallback_row;
+  text = atk_text_get_text (ATK_TEXT (accessible), 0, -1);
+  caret = atk_text_get_caret_offset (ATK_TEXT (accessible));
+  if (text == NULL || caret < 0)
+    {
+      g_free (text);
+      return fallback_row;
+    }
+
+  /* Walk the visible text up to the caret (a character offset),
+   * simulating visual rows: a character that would straddle the
+   * right edge starts the next row, a newline ends the row.
+   * Pending wrap needs no special case: the caret sits after the
+   * last typed character, and a full row of cols cells leaves
+   * col == cols on the same row until another character or a
+   * newline actually wraps. */
+  p = text;
+  while (*p != '\0')
+    {
+      gunichar ch = g_utf8_get_char (p);
+      gint w;
+      if (chars < caret)
+        {
+          if (ch == '\n')
+            {
+              row++;
+              col = 0;
+            }
+          else if (ch != '\r')
+            {
+              w = colour_char_width (ch);
+              if (w > 0 && col + w > cols)
+                {
+                  row++;
+                  col = 0;
+                }
+              col += w;
+            }
+        }
+      p = g_utf8_next_char (p);
+      chars++;
+      text_chars++;
+    }
+  g_free (text);
+
+  /* Cursor below the visible view (host scrolled up): the caret
+   * sits at the very end of the visible text, which alone would
+   * derive the bottom row -- the old clamp bug in miniature.
+   * The adjustment distinguishes it: the view is not at the
+   * bottom (value < upper - page) yet the caret has no visible
+   * text after it.  A cursor genuinely in the view while
+   * scrolled up has text after the caret and keeps its row; a
+   * cursor at the bottom prompt has the view at the bottom.
+   * Report rows, which the client already treats as hidden. */
+  if (caret >= text_chars)
+    {
+      GtkAdjustment *adjustment =
+        gtk_scrollable_get_vadjustment (GTK_SCROLLABLE (terminal));
+      if (adjustment != NULL
+          && gtk_adjustment_get_value (adjustment)
+               < gtk_adjustment_get_upper (adjustment)
+                   - gtk_adjustment_get_page_size (adjustment) - 0.5)
+        return rows;
+    }
+  if (row > rows)
+    row = rows;
+  return row;
+}
+
 static gboolean
 colour_attr_equal (const TerminalShareColourRun *a,
                    const TerminalShareColourRun *b)

@@ -70,7 +70,10 @@
  *     the × is not necessary.  Old clients ignore it, since atoi()
  *     stops at the space and titles follow the tab separator)
  *   <grid row 0>\n ... <grid row rows-1>\n
- *     (cols/rows are the grid size; cursor-row is a visible row;
+ *     (cols/rows are the grid size; cursor-row is a visible row,
+ *     or == rows when the cursor is below the visible view (host
+ *     scrolled up), in which case the client hides the cursor;
+ *     UPDATE cursor-row follows the same rule;
  *     the TABBAR line and exactly <rows> grid lines follow the SYNC
  *     line in the same frame.  Grid lines are padded to exactly
  *     <cols> cells with spaces carrying the trailing runs'
