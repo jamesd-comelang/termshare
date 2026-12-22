@@ -1400,6 +1400,66 @@ main (int argc, char **argv)
     vte_terminal_feed (t5, "\x1b[?1049l", -1);
     pump ();
 
+    /* O: a11y caret as cursor-row source.  Print caret offset,
+     * text, and derived row (newlines before caret) in alt input
+     * row, normal bottom, cursor-up, scrolled-up states. */
+#define A11Y_PROBE(label)                                             \
+    do {                                                              \
+      AtkObject *acc = gtk_widget_get_accessible (tw5);               \
+      pump ();                                                        \
+      if (acc != NULL && ATK_IS_TEXT (acc))                           \
+        {                                                             \
+          gchar *txt = atk_text_get_text (ATK_TEXT (acc), 0, -1);     \
+          gint caret = atk_text_get_caret_offset (ATK_TEXT (acc));    \
+          gint r = 0, k;                                              \
+          if (txt != NULL)                                            \
+            for (k = 0; k < caret && txt[k] != '\0'; k++)             \
+              if (txt[k] == '\n') r++;                                \
+          printf ("a11y-probe %s: caret=%d derived_row=%d "           \
+                  "text=[%.200s]\n", label, caret, r,                 \
+                  txt ? txt : "(null)");                              \
+          g_free (txt);                                               \
+        }                                                             \
+      else                                                            \
+        printf ("a11y-probe %s: no atk text\n", label);               \
+      fflush (stdout);                                                \
+    } while (0)
+    vte_terminal_reset (t5, TRUE, TRUE);
+    pump ();
+    for (i = 0; i < 50; i++)
+      {
+        char buf[32];
+        snprintf (buf, sizeof (buf), "A11Y%02d\r\n", i);
+        vte_terminal_feed (t5, buf, -1);
+      }
+    vte_terminal_feed (t5, "PROMPTA$ ", -1);
+    A11Y_PROBE ("normal-bottom");
+    vte_terminal_feed (t5, "\x1b[8A", -1);
+    A11Y_PROBE ("normal-cursor-up-8");
+    vte_terminal_feed (t5, "\x1b[8B", -1);
+    {
+      GtkAdjustment *a5 = gtk_scrollable_get_vadjustment (
+          GTK_SCROLLABLE (t5));
+      if (a5 != NULL)
+        gtk_adjustment_set_value (a5,
+                                  gtk_adjustment_get_value (a5) - 5);
+    }
+    A11Y_PROBE ("normal-scrolled-up-5");
+    {
+      GtkAdjustment *a5 = gtk_scrollable_get_vadjustment (
+          GTK_SCROLLABLE (t5));
+      if (a5 != NULL)
+        gtk_adjustment_set_value (a5, gtk_adjustment_get_upper (a5));
+    }
+    pump ();
+    vte_terminal_feed (t5, "\x1b[?1049h\x1b[22;1H> INPUTA"
+                           "\x1b[23;1HSTATUS\x1b[22;3H", -1);
+    A11Y_PROBE ("alt-input-row");
+    CURSOR_CASE2 ("alt-a11y-input-row", "INPUTA");
+    vte_terminal_feed (t5, "\x1b[?1049l", -1);
+    pump ();
+#undef A11Y_PROBE
+
     gtk_widget_destroy (win5);
     pump ();
 #undef CURSOR_CASE2
