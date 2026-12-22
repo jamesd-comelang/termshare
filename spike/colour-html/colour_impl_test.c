@@ -23,6 +23,7 @@
 #include <vte/vte.h>
 
 #include "terminal-share-colour.h"
+#include "terminal-share-resize.h"
 
 static int failures = 0;
 static int notes = 0;
@@ -1612,6 +1613,46 @@ main (int argc, char **argv)
     gtk_widget_destroy (win5);
     pump ();
 #undef CURSOR_CASE2
+  }
+
+  /* Resize classification (2026-12-22 live: maximized host,
+   * smaller remote, host ended much smaller than remote and was
+   * not restored on detach).  Simulate the server state machine:
+   * pending stays TRUE through intermediate geometry steps until
+   * the target is reached or the deadline passes. */
+  {
+    const gint64 t0 = 1000000;
+    const gint64 deadline =
+        t0 + TERMINAL_SHARE_REMOTE_RESIZE_SETTLE_US;
+    /* target 120x35, maximized grid was 200x50 */
+    check (terminal_share_classify_size_change (
+               TRUE, 120, 35, TRUE, t0, deadline, 80, 24)
+               == TERMINAL_SHARE_SIZE_REMOTE_INTERMEDIATE,
+           "resize: unmaximize intermediate 80x24 not local");
+    check (terminal_share_classify_size_change (
+               TRUE, 120, 35, TRUE, t0 + 100000, deadline, 90, 30)
+               == TERMINAL_SHARE_SIZE_REMOTE_INTERMEDIATE,
+           "resize: second intermediate step not local");
+    check (terminal_share_classify_size_change (
+               TRUE, 120, 35, TRUE, t0 + 200000, deadline, 120, 35)
+               == TERMINAL_SHARE_SIZE_REMOTE_SETTLED,
+           "resize: reaching target settles");
+    check (terminal_share_classify_size_change (
+               TRUE, 120, 35, FALSE, t0 + 300000, deadline, 130, 35)
+               == TERMINAL_SHARE_SIZE_LOCAL,
+           "resize: local drag after settle is local");
+    check (terminal_share_classify_size_change (
+               TRUE, 120, 35, TRUE, deadline + 1, deadline, 80, 24)
+               == TERMINAL_SHARE_SIZE_LOCAL,
+           "resize: change after settle deadline is local");
+    check (terminal_share_classify_size_change (
+               FALSE, 0, 0, FALSE, t0, deadline, 100, 40)
+               == TERMINAL_SHARE_SIZE_LOCAL,
+           "resize: no remote target is local");
+    check (terminal_share_classify_size_change (
+               TRUE, 120, 35, FALSE, t0, deadline, 120, 35)
+               == TERMINAL_SHARE_SIZE_REMOTE_SETTLED,
+           "resize: at target without pending is settled");
   }
 
   printf ("COLOUR IMPL TEST RESULT: %s (%d failures, %d notes)\n",

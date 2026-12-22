@@ -108,12 +108,16 @@ remote. On attach and on remote resize, per dimension:
 A maximized/fullscreen host window ignores grid resize requests
 (the VTE resize-window handler drops them in that state), so when
 a smaller remote needs the grid to shrink, the server unmaximizes
-the host window first and re-applies the size once the window
-manager clears the state. On disconnect, the host grid is restored
-to its pre-attach size and the window is re-maximized if the
-server unmaximized it, unless the host user resized locally while
-the remote was attached, in which case their resize wins and no
-restore happens. If the host
+the host window first and re-applies the size until the grid
+settles at the remote target: unmaximizing lands on the small
+pre-maximize geometry first, and that intermediate size is part
+of the server-initiated sequence, not a local resize, so it
+neither caps the remote ceiling nor cancels the restore. On
+disconnect, the host grid is restored to its pre-attach size and
+the window is re-maximized if the server unmaximized it, unless
+the host user resized locally while the remote was attached
+(after the remote resize settled), in which case their resize
+wins and no restore happens. If the host
 user enlarges the grid beyond the remote terminal while attached,
 the client crops to its own size from the top: the bottom lines
 (prompt and latest output) stay visible and the top lines scroll

@@ -22,6 +22,7 @@ terminal_sources = [
   'terminal-share-colour.h',
   'terminal-share-protocol.c',
   'terminal-share-protocol.h',
+  'terminal-share-resize.h',
   'terminal-share-server.c',
   'terminal-share-server.h',
   'terminal-util.c',
