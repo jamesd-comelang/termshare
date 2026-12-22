@@ -1319,6 +1319,87 @@ main (int argc, char **argv)
     pump ();
     CURSOR_CASE2 ("window-resize-rows-12", "PROMPTK$");
 
+    /* N: alt abs_row formula probes + set_size realign after
+     * desync + a11y caret + property list.  Print-only evidence. */
+    {
+      GObjectClass *klass = G_OBJECT_GET_CLASS (t5);
+      guint nprops = 0, pi;
+      GParamSpec **props = g_object_class_list_properties (klass,
+                                                           &nprops);
+      printf ("cursor2-probe properties:");
+      for (pi = 0; pi < nprops; pi++)
+        printf (" %s", g_param_spec_get_name (props[pi]));
+      printf ("\n");
+      g_free (props);
+    }
+    /* desync again, then set_size same size */
+    for (i = 0; i < 50; i++)
+      {
+        char buf[32];
+        snprintf (buf, sizeof (buf), "DESYNC%02d\r\n", i);
+        vte_terminal_feed (t5, buf, -1);
+      }
+    vte_terminal_feed (t5, "PROMPTN$ ", -1);
+    CURSOR_CASE2 ("desync-again", "PROMPTN$");
+    vte_terminal_set_size (t5, 79, 11);
+    pump ();
+    CURSOR_CASE2 ("desync-set-size-same-grid", "PROMPTN$");
+    /* a11y caret */
+    {
+      AtkObject *acc = gtk_widget_get_accessible (tw5);
+      printf ("cursor2-probe accessible=%p is_text=%d\n",
+              (void *) acc,
+              acc != NULL && ATK_IS_TEXT (acc) ? 1 : 0);
+      if (acc != NULL && ATK_IS_TEXT (acc))
+        {
+          gchar *txt = atk_text_get_text (ATK_TEXT (acc), 0, -1);
+          printf ("cursor2-probe caret=%d text_len=%lu\n",
+                  atk_text_get_caret_offset (ATK_TEXT (acc)),
+                  txt ? (unsigned long) strlen (txt) : 0UL);
+          g_free (txt);
+        }
+    }
+    /* alt cursor at several rows over full scrollback */
+    {
+      glong cw = vte_terminal_get_char_width (t5);
+      glong ch = vte_terminal_get_char_height (t5);
+      if (cw > 0 && ch > 0)
+        gtk_window_resize (GTK_WINDOW (win5), 80 * cw, 24 * ch);
+    }
+    pump ();
+    vte_terminal_feed (t5, "\x1b[?1049h", -1);
+    vte_terminal_feed (t5, "\x1b[6;1HROW5INPUT", -1);
+    vte_terminal_feed (t5, "\x1b[6;3H", -1);
+    CURSOR_CASE2 ("alt-full-row5", "ROW5INPUT");
+    vte_terminal_feed (t5, "\x1b[1;1HROW0INPUT", -1);
+    vte_terminal_feed (t5, "\x1b[1;3H", -1);
+    CURSOR_CASE2 ("alt-full-row0", "ROW0INPUT");
+    vte_terminal_feed (t5, "\x1b[?1049l", -1);
+    pump ();
+    /* alt over small (not full) scrollback, and over none */
+    vte_terminal_reset (t5, TRUE, TRUE);
+    pump ();
+    for (i = 0; i < 50; i++)
+      {
+        char buf[32];
+        snprintf (buf, sizeof (buf), "SMALL%02d\r\n", i);
+        vte_terminal_feed (t5, buf, -1);
+      }
+    vte_terminal_feed (t5, "PROMPTS$ ", -1);
+    CURSOR_CASE2 ("small-scrollback-bottom", "PROMPTS$");
+    vte_terminal_feed (t5, "\x1b[?1049h\x1b[23;1H> INPUTS"
+                           "\x1b[24;1HSTATUS\x1b[23;3H", -1);
+    CURSOR_CASE2 ("alt-small-scrollback-input-row", "INPUTS");
+    vte_terminal_feed (t5, "\x1b[?1049l", -1);
+    vte_terminal_reset (t5, TRUE, TRUE);
+    pump ();
+    vte_terminal_feed (t5, "PROMPT0$ ", -1);
+    vte_terminal_feed (t5, "\x1b[?1049h\x1b[23;1H> INPUT0"
+                           "\x1b[24;1HSTATUS\x1b[23;3H", -1);
+    CURSOR_CASE2 ("alt-no-scrollback-input-row", "INPUT0");
+    vte_terminal_feed (t5, "\x1b[?1049l", -1);
+    pump ();
+
     gtk_widget_destroy (win5);
     pump ();
 #undef CURSOR_CASE2
