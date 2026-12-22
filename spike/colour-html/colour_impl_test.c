@@ -1118,6 +1118,163 @@ main (int argc, char **argv)
 #undef CURSOR_CASE
   }
 
+  /* Cursor below prompt (2026-12-22 screenshot: prompt at grid
+   * row ~13, cursor ~8 rows below it, blank rows between, after
+   * bg-fill+autowrap install with host restart).  Cases A-E above
+   * proved adjustment == first visible row for steady state.
+   * Suspects now: attach-time resize (host grid shrinks to remote
+   * size via vte_terminal_set_size), resize back, large
+   * scrollback, scrolled-up view with new output.  Print geometry,
+   * prompt index in snapshot, raw (unclamped) and clamped
+   * cursor_row for each.  Hard-check prompt index == cursor_row
+   * only where the prompt is in the snapshot; where it is not,
+   * print NOTE with the shape (that shape itself is evidence). */
+  {
+    GtkWidget *win5 = gtk_window_new (GTK_WINDOW_TOPLEVEL);
+    GtkWidget *tw5 = vte_terminal_new ();
+    VteTerminal *t5 = VTE_TERMINAL (tw5);
+    int i;
+
+    vte_terminal_set_size (t5, 80, 24);
+    vte_terminal_set_scrollback_lines (t5, 10000);
+    gtk_container_add (GTK_CONTAINER (win5), tw5);
+    gtk_widget_show_all (win5);
+    pump ();
+
+#define CURSOR_CASE2(label, needle)                                   \
+    do {                                                              \
+      GtkAdjustment *a5 = gtk_scrollable_get_vadjustment (            \
+          GTK_SCROLLABLE (t5));                                       \
+      glong col5 = -1, abs5 = -1, fv5, raw5, crow5, pidx5 = -1;       \
+      glong cols5 = vte_terminal_get_column_count (t5);               \
+      glong rows5 = vte_terminal_get_row_count (t5);                  \
+      TerminalShareColourRow *snap5 = NULL;                           \
+      pump ();                                                        \
+      cols5 = vte_terminal_get_column_count (t5);                     \
+      rows5 = vte_terminal_get_row_count (t5);                        \
+      vte_terminal_get_cursor_position (t5, &col5, &abs5);            \
+      fv5 = a5 ? (glong) gtk_adjustment_get_value (a5) : 0;           \
+      if (fv5 < 0) fv5 = 0;                                           \
+      if (fv5 > abs5) fv5 = abs5;                                     \
+      raw5 = abs5 - fv5;                                              \
+      crow5 = raw5;                                                   \
+      if (crow5 < 0) crow5 = 0;                                       \
+      if (crow5 > rows5 - 1) crow5 = rows5 - 1;                       \
+      if (terminal_share_colour_snapshot (t5, fv5, cols5, rows5,      \
+                                          &snap5))                    \
+        {                                                             \
+          glong r5;                                                   \
+          for (r5 = 0; r5 < rows5; r5++)                              \
+            if (snap5[r5].text != NULL                                \
+                && strstr (snap5[r5].text, needle) != NULL)           \
+              pidx5 = r5;                                             \
+          printf ("cursor2-case %s: grid=%ldx%ld adj value=%.3f "     \
+                  "upper=%.3f page=%.3f abs_row=%ld col=%ld "         \
+                  "first_visible=%ld raw_row=%ld cursor_row=%ld "     \
+                  "prompt_idx=%ld\n",                                 \
+                  label, cols5, rows5,                                \
+                  a5 ? gtk_adjustment_get_value (a5) : -1.0,          \
+                  a5 ? gtk_adjustment_get_upper (a5) : -1.0,          \
+                  a5 ? gtk_adjustment_get_page_size (a5) : -1.0,      \
+                  abs5, col5, fv5, raw5, crow5, pidx5);                \
+          for (r5 = 0; r5 < rows5; r5++)                              \
+            printf ("  snap2[%ld]=[%.60s]%s%s\n", r5,                 \
+                    snap5[r5].text ? snap5[r5].text : "(null)",       \
+                    r5 == crow5 ? "  <-- cursor_row" : "",            \
+                    r5 == pidx5 ? "  <-- prompt" : "");               \
+          if (pidx5 >= 0)                                             \
+            check (pidx5 == crow5,                                    \
+                   "cursor2: prompt_idx == cursor_row (" label ")");  \
+          else                                                        \
+            note ("cursor2: prompt not in snapshot (" label ")");     \
+          terminal_share_colour_snapshot_free (snap5, rows5);         \
+        }                                                             \
+      else                                                            \
+        check (0, "cursor2 snapshot TRUE (" label ")");               \
+      fflush (stdout);                                                \
+    } while (0)
+
+    /* F: scrollback + prompt at bottom of 80x24, then shrink rows
+     * to 12 as attach to a shorter remote does. */
+    for (i = 0; i < 100; i++)
+      {
+        char buf[32];
+        snprintf (buf, sizeof (buf), "HIST%03d\r\n", i);
+        vte_terminal_feed (t5, buf, -1);
+      }
+    vte_terminal_feed (t5, "PROMPTF$ ", -1);
+    CURSOR_CASE2 ("pre-shrink-rows", "PROMPTF$");
+    vte_terminal_set_size (t5, 80, 12);
+    pump ();
+    CURSOR_CASE2 ("shrink-rows-24-to-12", "PROMPTF$");
+
+    /* G: grow rows back to 24 (remote taller / detach restore). */
+    vte_terminal_set_size (t5, 80, 24);
+    pump ();
+    CURSOR_CASE2 ("grow-rows-12-to-24", "PROMPTF$");
+
+    /* H: long wrapped history, shrink cols 80 -> 40 (narrower
+     * remote), then grow back. */
+    vte_terminal_feed (t5, "\r\n", -1);
+    for (i = 0; i < 40; i++)
+      {
+        char buf[96];
+        snprintf (buf, sizeof (buf),
+                  "LONG%02d-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n", i);
+        vte_terminal_feed (t5, buf, -1);
+      }
+    vte_terminal_feed (t5, "PROMPTH$ ", -1);
+    CURSOR_CASE2 ("pre-shrink-cols", "PROMPTH$");
+    vte_terminal_set_size (t5, 40, 24);
+    pump ();
+    CURSOR_CASE2 ("shrink-cols-80-to-40", "PROMPTH$");
+    vte_terminal_set_size (t5, 80, 24);
+    pump ();
+    CURSOR_CASE2 ("grow-cols-40-to-80", "PROMPTH$");
+
+    /* I: scrolled up 8, then new output arrives while scrolled. */
+    {
+      GtkAdjustment *a5 = gtk_scrollable_get_vadjustment (
+          GTK_SCROLLABLE (t5));
+      if (a5 != NULL)
+        gtk_adjustment_set_value (a5,
+                                  gtk_adjustment_get_value (a5) - 8);
+    }
+    pump ();
+    CURSOR_CASE2 ("scrolled-up-8", "PROMPTH$");
+    vte_terminal_feed (t5, "\r\nNEWOUT1\r\nNEWOUT2\r\nPROMPTI$ ", -1);
+    CURSOR_CASE2 ("scrolled-up-8-new-output", "PROMPTI$");
+    {
+      GtkAdjustment *a5 = gtk_scrollable_get_vadjustment (
+          GTK_SCROLLABLE (t5));
+      if (a5 != NULL)
+        gtk_adjustment_set_value (a5, gtk_adjustment_get_upper (a5));
+    }
+    pump ();
+    CURSOR_CASE2 ("back-to-bottom", "PROMPTI$");
+
+    /* J: large scrollback, 10000 lines. */
+    for (i = 0; i < 10000; i++)
+      {
+        char buf[32];
+        snprintf (buf, sizeof (buf), "BIG%05d\r\n", i);
+        vte_terminal_feed (t5, buf, -1);
+      }
+    vte_terminal_feed (t5, "PROMPTJ$ ", -1);
+    CURSOR_CASE2 ("large-scrollback", "PROMPTJ$");
+    vte_terminal_set_size (t5, 80, 12);
+    pump ();
+    CURSOR_CASE2 ("large-scrollback-shrink-rows", "PROMPTJ$");
+    vte_terminal_set_size (t5, 40, 12);
+    pump ();
+    CURSOR_CASE2 ("large-scrollback-shrink-cols", "PROMPTJ$");
+
+    gtk_widget_destroy (win5);
+    pump ();
+#undef CURSOR_CASE2
+  }
+
   printf ("COLOUR IMPL TEST RESULT: %s (%d failures, %d notes)\n",
           failures == 0 ? "PASS" : "FAIL", failures, notes);
   return failures == 0 ? 0 : 1;
