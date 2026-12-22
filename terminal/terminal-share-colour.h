@@ -157,7 +157,8 @@ terminal_share_colour_snapshot_free (TerminalShareColourRow *rows,
  * rows of cols cells (same cell counting as the plain-lines
  * chunking) gives the true visible row in every state measured
  * on VTE 0.68 and 0.76: normal bottom, cursor moved up,
- * scrolled-up view (caret at end of visible text, row == rows),
+ * scrolled-up view (caret at end of visible text with the view
+ * not at the bottom: row == rows, hidden),
  * alt screen, wrapped lines, unicode, hidden cursor.
  *
  * fallback_row is the caller's old clamped derivation, returned

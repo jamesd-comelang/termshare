@@ -169,7 +169,7 @@ terminal_share_cursor_visible_row (VteTerminal *terminal,
   gchar *text;
   gint caret;
   const gchar *p;
-  glong row = 0, col = 0, chars = 0;
+  glong row = 0, col = 0, chars = 0, text_chars = 0;
 
   if (terminal == NULL || cols < 1 || rows < 1)
     return fallback_row;
@@ -192,35 +192,53 @@ terminal_share_cursor_visible_row (VteTerminal *terminal,
    * col == cols on the same row until another character or a
    * newline actually wraps. */
   p = text;
-  while (*p != '\0' && chars < caret)
+  while (*p != '\0')
     {
       gunichar ch = g_utf8_get_char (p);
       gint w;
-      if (ch == '\n')
+      if (chars < caret)
         {
-          row++;
-          col = 0;
-        }
-      else if (ch != '\r')
-        {
-          w = colour_char_width (ch);
-          if (w > 0 && col + w > cols)
+          if (ch == '\n')
             {
               row++;
               col = 0;
             }
-          col += w;
+          else if (ch != '\r')
+            {
+              w = colour_char_width (ch);
+              if (w > 0 && col + w > cols)
+                {
+                  row++;
+                  col = 0;
+                }
+              col += w;
+            }
         }
       p = g_utf8_next_char (p);
       chars++;
+      text_chars++;
     }
   g_free (text);
 
-  /* Cursor below the visible view (host scrolled up) reports the
-   * caret at the end of the visible text: row == rows, which the
-   * client already treats as hidden.  Anything further is not a
-   * state VTE produces; clamp only that impossibility, never a
-   * genuine in-view row. */
+  /* Cursor below the visible view (host scrolled up): the caret
+   * sits at the very end of the visible text, which alone would
+   * derive the bottom row -- the old clamp bug in miniature.
+   * The adjustment distinguishes it: the view is not at the
+   * bottom (value < upper - page) yet the caret has no visible
+   * text after it.  A cursor genuinely in the view while
+   * scrolled up has text after the caret and keeps its row; a
+   * cursor at the bottom prompt has the view at the bottom.
+   * Report rows, which the client already treats as hidden. */
+  if (caret >= text_chars)
+    {
+      GtkAdjustment *adjustment =
+        gtk_scrollable_get_vadjustment (GTK_SCROLLABLE (terminal));
+      if (adjustment != NULL
+          && gtk_adjustment_get_value (adjustment)
+               < gtk_adjustment_get_upper (adjustment)
+                   - gtk_adjustment_get_page_size (adjustment) - 0.5)
+        return rows;
+    }
   if (row > rows)
     row = rows;
   return row;
